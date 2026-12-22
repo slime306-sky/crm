@@ -589,8 +589,7 @@ def upgrade() -> None:
         sa.column("id", sa.Uuid()),
         sa.column("name", sa.String()),
         sa.column("duty", sa.String()),
-        # A JSON string literal: renders in offline SQL and casts implicitly to JSON.
-        sa.column("allowed_units", sa.String()),
+        sa.column("allowed_units", sa.JSON()),
         sa.column("is_active", sa.Boolean()),
     )
     op.bulk_insert(
@@ -600,7 +599,7 @@ def upgrade() -> None:
                 "id": uuid4(),
                 "name": name,
                 "duty": duty,
-                "allowed_units": json.dumps(_UNITS),
+                "allowed_units": list(_UNITS),
                 "is_active": True,
             }
             for name, duty in _PRODUCTS

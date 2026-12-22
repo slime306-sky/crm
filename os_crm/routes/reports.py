@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from os_acm.core.database import get_db as get_acm_db
 from os_crm.core.database import get_db
+from os_crm.normalize import normalize_code
 from os_crm.routes.deps import perm, user_id_of
 from os_crm.services import access, reports
 from os_crm.services.inquiries import InquiryFilters
@@ -41,8 +42,8 @@ async def inquiry_report(
         product_id=product_id,
         site_city=site_city,
         site_state=site_state,
-        application_type_code=application_type_code,
-        source_code=source_code,
+        application_type_code=normalize_code(application_type_code),
+        source_code=normalize_code(source_code),
         amount_min=amount_min,
         amount_max=amount_max,
     )

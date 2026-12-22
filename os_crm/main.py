@@ -14,6 +14,32 @@ from os_crm.routes import (
     transitions_router,
 )
 
+_UNPREFIXED = ("masters", "customers", "inquiries", "transitions", "reports", "health")
+
+
+class CrmPrefixFallback:
+    """Route ``/masters/...`` to ``/crm/masters/...`` when a client leaves out the ``/crm`` part.
+
+    Behind the proxy the public URL is ``/backend/lets/crm/crm/...``; the doubled ``crm`` is easy
+    to drop. Only the standalone app gets this: in the monolith, un-prefixed paths belong to
+    other modules.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            root = scope.get("root_path", "")
+            path = scope["path"]
+            has_root = bool(root) and path.startswith(root)
+            route_path = path[len(root) :] if has_root else path
+            first = route_path.lstrip("/").split("/", 1)[0]
+            if first in _UNPREFIXED:
+                new_path = f"{root if has_root else ''}/crm{route_path}"
+                scope = dict(scope, path=new_path, raw_path=new_path.encode())
+        await self.app(scope, receive, send)
+
 
 def create_app() -> FastAPI:
     """Create the CRM FastAPI application."""
@@ -48,6 +74,7 @@ def create_app() -> FastAPI:
         return response
 
     install_error_handlers(application)
+    application.add_middleware(CrmPrefixFallback)
 
     @application.exception_handler(StaleDataError)
     async def _stale(request: Request, _error: StaleDataError):

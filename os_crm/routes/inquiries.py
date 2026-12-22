@@ -9,6 +9,7 @@ from os_acm.core.database import get_db as get_acm_db
 from os_crm.core.database import get_db
 from os_crm.core.errors import CRMError
 from os_crm.model import Activity, Inquiry, Origin, Quotation
+from os_crm.normalize import normalize_code, normalize_outcome, normalize_stage
 from os_crm.routes.deps import perm, user_id_of
 from os_crm.schema.activities import ActivityCreate, ActivityResponse, ActivityVoid
 from os_crm.schema.common import Page
@@ -114,14 +115,14 @@ async def list_inquiries(
     actor = user_id_of(user)
     see_all = await access.has(acm_db, actor, "crm.inquiry.list.all")
     filters = InquiryFilters(
-        stage=stage,
-        outcome=outcome,
+        stage=normalize_stage(stage),
+        outcome=normalize_outcome(outcome),
         owner_id=owner_id,
         customer_id=customer_id,
         site_city=site_city,
         site_state=site_state,
-        application_type_code=application_type_code,
-        source_code=source_code,
+        application_type_code=normalize_code(application_type_code),
+        source_code=normalize_code(source_code),
         product_id=product_id,
         amount_min=amount_min,
         amount_max=amount_max,

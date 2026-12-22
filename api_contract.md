@@ -41,11 +41,28 @@ permissions. Behind Caddy the prefix is `/backend/lets/crm`.
 | GET | `/crm/transitions?status=PENDING&inquiry_id` | `crm.inquiry.review` | Review queue |
 | POST | `/crm/transitions/{id}/decision` | `crm.inquiry.review` | `{decision: approve\|reject, reason}`. Not own request; reviewer role level must be higher than the requester's. Re-checks state, version and evidence |
 | GET | `/crm/reports/inquiries?group_by=stage\|owner\|source\|city\|state\|application_type\|product` | `crm.report.read` (own) / `.read.all` | Pipeline groups, confirmed value, conversion, aging, activity performance |
+| GET | `/crm/masters` | authenticated | Every group and every product at once: `{groups: {SOURCE: [...], ...}, products: [...]}` |
 | GET | `/crm/masters/{group}` · `/crm/masters/products` | authenticated | Active values (`include_inactive=true` for all) |
 | POST / PATCH | `/crm/masters/{group}[/{code}]` · `/crm/masters/products[/{id}]` | `crm.master.manage` | Deactivate, never delete |
 
 ¹ read: owner, or `crm.inquiry.list.all` / `crm.inquiry.manage.all` (plus one of `crm.inquiry.read`/`list`/`list.all`).
 ² act: owner, or `crm.inquiry.manage.all`.
+
+## Lenient input (fallbacks)
+
+Stored codes are always upper case. Input is folded to that form instead of being rejected:
+
+- **Codes** (`source_code`, `channel`, `unit_code`, `reason_code`, lookup `code`, ...): trimmed, inner spaces collapsed, upper-cased. `" self  generated "` → `SELF GENERATED`. `execution_status` and `currency` too.
+- **Lookup groups** in `/crm/masters/{group}`: any case, `-`/space for `_`, plurals and common aliases. `source`, `sources`, `follow-up-action`, `application-type`, `close reasons` all work. An unknown group returns `404` listing the known groups.
+- **Stages / outcomes** (transitions, reopen, list filters): `ufa`, `IM` → `I&M`, `Offer Sent` → `OFR`, `lost` → `LOS`, `cancelled` → `CNL`, `confirmed` → `CFM`.
+- **Decision**: `approve`/`approved`/`APPROVE`, `reject`/`rejected`.
+- **Evidence flags** (`contact_confirmed`, `meeting_completed`, `offer_acknowledged`): `true`, `"true"`, `"yes"`, `1`.
+- **Review queue** `status`: any case.
+- **Path**: the standalone service also answers without the `/crm` segment, so `/backend/lets/crm/masters/source` works like `/backend/lets/crm/crm/masters/source`. Not applied in the monolith, where un-prefixed paths belong to other modules.
+
+## Demo data
+
+`scripts/seed_demo.py` seeds a running CRM through this API (customers, an inquiry at every stage, every outcome, approvals, rejections, reopen, every channel and lookup code) and checks each response. See the script's docstring.
 
 ## Transition evidence (policy `2026-12-v1`)
 

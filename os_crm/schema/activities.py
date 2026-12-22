@@ -1,15 +1,14 @@
 from datetime import datetime
-from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from os_crm.schema.common import Code, LongText
+from os_crm.schema.common import Code, ExecutionStatus, LongText
 
 
 class ActivityFields(BaseModel):
     channel: Code
-    execution_status: Literal["PLANNED", "COMPLETED"]
+    execution_status: ExecutionStatus
     type_code: Code | None = None
     location_code: Code | None = None
     category_code: Code | None = None

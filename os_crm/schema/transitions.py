@@ -1,23 +1,29 @@
 from datetime import datetime
 from decimal import Decimal
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
+from os_crm.normalize import normalize_code, normalize_decision, normalize_outcome, normalize_stage
 from os_crm.policy import STAGES, TERMINAL_OUTCOMES
-from os_crm.schema.common import Code
+from os_crm.schema.common import Code, Currency
+
+StageIn = Annotated[str, BeforeValidator(normalize_stage)]
+OutcomeIn = Annotated[str, BeforeValidator(normalize_outcome)]
 
 
 class TransitionCreate(BaseModel):
-    target_stage: str | None = None
-    target_outcome: str | None = None
+    target_stage: StageIn | None = None
+    target_outcome: OutcomeIn | None = None
     expected_version: int = Field(..., ge=1)
     evidence: dict[str, Any] = Field(default_factory=dict)
     reason: str | None = Field(default=None, max_length=2000)
 
     @model_validator(mode="after")
     def _one_target(self) -> "TransitionCreate":
+        if isinstance(self.evidence.get("reason_code"), str):
+            self.evidence["reason_code"] = normalize_code(self.evidence["reason_code"])
         if (self.target_stage is None) == (self.target_outcome is None):
             raise ValueError("Give exactly one of target_stage or target_outcome.")
         if self.target_stage is not None and self.target_stage not in STAGES:
@@ -30,12 +36,12 @@ class TransitionCreate(BaseModel):
 
 
 class Decision(BaseModel):
-    decision: Literal["approve", "reject"]
+    decision: Annotated[Literal["approve", "reject"], BeforeValidator(normalize_decision)]
     reason: str = Field(..., min_length=1, max_length=2000)
 
 
 class Reopen(BaseModel):
-    target_stage: str
+    target_stage: StageIn
     reason: str = Field(..., min_length=1, max_length=2000)
     expected_version: int = Field(..., ge=1)
 
@@ -71,7 +77,7 @@ class QuotationLineIn(BaseModel):
 
 class QuotationCreate(BaseModel):
     lines: list[QuotationLineIn] = Field(..., min_length=1, max_length=100)
-    currency: str = Field(default="INR", min_length=3, max_length=3)
+    currency: Currency = "INR"
 
 
 class QuotationSend(BaseModel):

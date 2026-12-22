@@ -9,6 +9,7 @@ from os_acm.services.access import get_current_user
 from os_crm.core.database import get_db
 from os_crm.core.errors import CRMError, not_found
 from os_crm.model import LookupGroup, LookupValue, Product
+from os_crm.normalize import normalize_code, normalize_group
 from os_crm.routes.deps import perm
 from os_crm.schema.masters import (
     LookupCreate,
@@ -25,9 +26,39 @@ router = APIRouter(prefix="/crm/masters", tags=["crm-masters"])
 
 
 def _check_group(group: str) -> str:
-    if group not in LookupGroup.ALL:
-        raise not_found("Lookup group")
-    return group
+    """Accept ``SOURCE``, ``source``, ``sources``, ``follow-up-action`` ... as the same group."""
+    canonical = normalize_group(group, LookupGroup.ALL)
+    if canonical is None:
+        raise CRMError(
+            404,
+            "not_found",
+            f"Lookup group '{group}' not found. Known groups: {', '.join(LookupGroup.ALL)}.",
+        )
+    return canonical
+
+
+@router.get("")
+async def list_all_masters(
+    include_inactive: bool = False,
+    _user=Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Every lookup group and every product in one call, for forms that need them all."""
+    query = select(LookupValue).order_by(LookupValue.group, LookupValue.sort_order)
+    products = select(Product).order_by(Product.name)
+    if not include_inactive:
+        query = query.where(LookupValue.is_active.is_(True))
+        products = products.where(Product.is_active.is_(True))
+    groups: dict[str, list[dict]] = {group: [] for group in LookupGroup.ALL}
+    for row in (await db.scalars(query)).all():
+        groups.setdefault(row.group, []).append(LookupResponse.model_validate(row).model_dump())
+    return {
+        "groups": groups,
+        "products": [
+            ProductResponse.model_validate(p).model_dump(mode="json")
+            for p in (await db.scalars(products)).all()
+        ],
+    }
 
 
 @router.get("/products", response_model=list[ProductResponse])
@@ -125,7 +156,7 @@ async def update_lookup(
     """Edit or deactivate a value. Values are never deleted: records may reference them."""
     value = await db.scalar(
         select(LookupValue).where(
-            LookupValue.group == _check_group(group), LookupValue.code == code
+            LookupValue.group == _check_group(group), LookupValue.code == normalize_code(code)
         )
     )
     if value is None:

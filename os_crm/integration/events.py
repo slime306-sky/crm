@@ -1,17 +1,17 @@
 """Data shapes other modules exchange with CRM through ``os_crm.integration``."""
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, EmailStr, Field, model_validator
 
-Code = str
+from os_crm.schema.common import Code, ExecutionStatus
 
 
 class DarActivity(BaseModel):
-    channel: Code = Field(..., min_length=1, max_length=80)
-    execution_status: Literal["PLANNED", "COMPLETED"]
+    channel: Code
+    execution_status: ExecutionStatus
     type_code: Code | None = None
     location_code: Code | None = None
     category_code: Code | None = None
@@ -43,7 +43,10 @@ class DarSalesEvent(BaseModel):
     event_id: str = Field(..., min_length=1, max_length=120)
     dar_entry_id: UUID
     reporter_id: UUID
-    lead_type: Literal["new", "old"]
+    lead_type: Annotated[
+        Literal["new", "old"],
+        BeforeValidator(lambda v: v.strip().lower() if isinstance(v, str) else v),
+    ]
     customer: DarCustomer | None = None
     customer_id: UUID | None = None
     source_code: Code | None = None

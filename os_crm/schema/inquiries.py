@@ -5,7 +5,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from os_crm.schema.common import Code, LongText, ShortText
+from os_crm.schema.common import Code, Currency, LongText, ShortText
 from os_crm.schema.customers import CustomerCreate
 
 
@@ -28,7 +28,7 @@ class InquiryFieldsIn(BaseModel):
     site_country: ShortText | None = None
     requirement: LongText | None = None
     estimated_amount: Decimal | None = Field(default=None, ge=0, max_digits=14, decimal_places=2)
-    currency: str | None = Field(default=None, min_length=3, max_length=3)
+    currency: Currency | None = None
 
 
 class InquiryCreate(InquiryFieldsIn):

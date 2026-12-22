@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from os_acm.core.database import get_db as get_acm_db
 from os_crm.core.database import get_db
 from os_crm.model import TransitionRequest
+from os_crm.normalize import normalize_code
 from os_crm.routes.deps import perm, user_id_of
 from os_crm.schema.transitions import Decision, TransitionResponse
 from os_crm.services import transitions
@@ -23,7 +24,7 @@ async def review_queue(
     _user=Depends(perm("crm.inquiry.review")),
     db: AsyncSession = Depends(get_db),
 ) -> list[TransitionRequest]:
-    query = select(TransitionRequest).where(TransitionRequest.status == status)
+    query = select(TransitionRequest).where(TransitionRequest.status == normalize_code(status))
     if inquiry_id is not None:
         query = query.where(TransitionRequest.inquiry_id == inquiry_id)
     rows = await db.scalars(

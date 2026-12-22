@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from os_crm.core.errors import CRMError
 from os_crm.model import Activity, Inquiry, InquiryProduct, LookupValue, Quotation
+from os_crm.normalize import normalize_code, truthy
 
 POLICY_VERSION = "2026-12-v1"
 
@@ -61,7 +62,7 @@ def _text(key: str) -> Check:
 
 def _true(key: str) -> Check:
     async def check(_db: AsyncSession, _inquiry: Inquiry, evidence: dict[str, Any]) -> bool:
-        return evidence.get(key) is True
+        return truthy(evidence.get(key))
 
     return check
 
@@ -132,7 +133,7 @@ async def _positive_amount(_db: AsyncSession, _inquiry: Inquiry, evidence: dict[
 
 
 async def _close_reason(db: AsyncSession, _inquiry: Inquiry, evidence: dict[str, Any]) -> bool:
-    code = evidence.get("reason_code")
+    code = normalize_code(evidence.get("reason_code"))
     if not isinstance(code, str):
         return False
     found = await db.scalar(

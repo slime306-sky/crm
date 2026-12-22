@@ -1,0 +1,421 @@
+"""Server-side transition engine with optional reviewer approval (spec §7)."""
+
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from os_crm.core.errors import CRMError, not_found
+from os_crm.model import (
+    Inquiry,
+    Quotation,
+    QuotationStatus,
+    RequestKind,
+    RequestStatus,
+    TransitionRequest,
+)
+from os_crm.policy import (
+    CALL_GATE,
+    CFM,
+    NA,
+    POLICY_VERSION,
+    STAGES,
+    allowed_targets,
+    ensure_open,
+    evaluate,
+    rule_for,
+)
+from os_crm.services import access, history
+from os_crm.services.activities import count_eligible_calls
+from os_crm.services.history import jsonable, utcnow
+from os_crm.services.inquiries import check_version, load_inquiry
+
+
+@dataclass
+class TransitionResult:
+    request: TransitionRequest
+    applied: bool
+    error: CRMError | None = None
+
+
+async def _pending_exists(db: AsyncSession, inquiry_id: UUID) -> bool:
+    count = await db.scalar(
+        select(func.count(TransitionRequest.id)).where(
+            TransitionRequest.inquiry_id == inquiry_id,
+            TransitionRequest.status == RequestStatus.PENDING,
+        )
+    )
+    return bool(count)
+
+
+def _new_request(
+    inquiry: Inquiry,
+    *,
+    kind: str,
+    target_stage: str | None,
+    target_outcome: str | None,
+    evidence: dict[str, Any],
+    reason: str | None,
+    actor_id: UUID,
+    expected_version: int,
+    status: str,
+    missing: list[str] | None = None,
+) -> TransitionRequest:
+    return TransitionRequest(
+        inquiry_id=inquiry.id,
+        kind=kind,
+        from_stage=inquiry.stage,
+        target_stage=target_stage,
+        target_outcome=target_outcome,
+        evidence=jsonable(evidence),
+        reason=reason,
+        requested_by=actor_id,
+        requested_at=utcnow(),
+        expected_version=expected_version,
+        policy_version=POLICY_VERSION,
+        status=status,
+        missing_tasks=missing or [],
+    )
+
+
+async def _apply_stage(
+    db: AsyncSession, inquiry: Inquiry, request: TransitionRequest, actor_id: UUID
+) -> None:
+    before = inquiry.stage
+    inquiry.stage = request.target_stage
+    inquiry.stage_entered_at = utcnow()
+    await db.flush()
+    await history.record(
+        db,
+        inquiry.id,
+        "stage_changed",
+        actor_id,
+        changes={"stage": {"before": before, "after": inquiry.stage}, "request_id": request.id},
+        reason=request.reason,
+        ref_id=request.id,
+    )
+
+
+async def _apply_outcome(
+    db: AsyncSession, inquiry: Inquiry, request: TransitionRequest, actor_id: UUID
+) -> None:
+    evidence = request.evidence or {}
+    inquiry.outcome = request.target_outcome
+    inquiry.closed_at = utcnow()
+    inquiry.closed_by = actor_id
+    if request.target_outcome == CFM:
+        inquiry.order_reference = evidence.get("order_reference")
+        inquiry.confirmed_amount = Decimal(str(evidence.get("confirmed_amount")))
+        final_id = evidence.get("final_quotation_id")
+        if final_id:
+            quotation = await db.get(Quotation, UUID(str(final_id)))
+            if quotation is not None and quotation.inquiry_id == inquiry.id:
+                quotation.status = QuotationStatus.ACCEPTED
+    else:
+        inquiry.close_reason_code = evidence.get("reason_code")
+        inquiry.closure_remark = evidence.get("closure_remark")
+    await db.flush()
+    await history.record(
+        db,
+        inquiry.id,
+        "outcome_set",
+        actor_id,
+        changes={
+            "outcome": {"before": NA, "after": inquiry.outcome},
+            "last_stage": inquiry.stage,
+            "requested_by": request.requested_by,
+            "request_id": request.id,
+            "evidence": evidence,
+        },
+        reason=request.decision_reason or request.reason,
+        ref_id=request.id,
+    )
+
+
+async def request_transition(
+    db: AsyncSession,
+    acm_db: AsyncSession,
+    inquiry_id: UUID,
+    *,
+    actor_id: UUID,
+    target_stage: str | None,
+    target_outcome: str | None,
+    evidence: dict[str, Any],
+    reason: str | None,
+    expected_version: int,
+) -> TransitionResult:
+    inquiry = await load_inquiry(db, inquiry_id, for_update=True)
+    await access.require_act_on_inquiry(acm_db, actor_id, inquiry)
+    ensure_open(inquiry)
+    check_version(inquiry, expected_version)
+    if await _pending_exists(db, inquiry.id):
+        raise CRMError(409, "pending_exists", "Another transition is awaiting review.")
+
+    kind = RequestKind.OUTCOME if target_outcome is not None else RequestKind.STAGE
+    common = {
+        "kind": kind,
+        "target_stage": target_stage,
+        "target_outcome": target_outcome,
+        "evidence": evidence,
+        "reason": reason,
+        "actor_id": actor_id,
+        "expected_version": expected_version,
+    }
+    rule = rule_for(inquiry.stage, target_stage, target_outcome)
+    if rule is None:
+        request = _new_request(
+            inquiry, **common, status=RequestStatus.REJECTED, missing=["edge_not_allowed"]
+        )
+        db.add(request)
+        await db.flush()
+        target = target_stage or target_outcome
+        return TransitionResult(
+            request,
+            False,
+            CRMError(
+                422,
+                "edge_not_allowed",
+                f"{inquiry.stage} → {target} is not allowed by policy {POLICY_VERSION}.",
+            ),
+        )
+
+    missing = await evaluate(db, inquiry, rule, evidence)
+    if missing:
+        request = _new_request(inquiry, **common, status=RequestStatus.REJECTED, missing=missing)
+        db.add(request)
+        await db.flush()
+        await history.record(
+            db,
+            inquiry.id,
+            "transition_rejected",
+            actor_id,
+            changes={"target": target_stage or target_outcome, "missing_tasks": missing},
+            ref_id=request.id,
+        )
+        return TransitionResult(
+            request,
+            False,
+            CRMError(
+                422,
+                "transition_incomplete",
+                "Required tasks or evidence are missing.",
+                missing_tasks=missing,
+            ),
+        )
+
+    if rule.needs_approval:
+        request = _new_request(inquiry, **common, status=RequestStatus.PENDING)
+        db.add(request)
+        await db.flush()
+        await history.record(
+            db,
+            inquiry.id,
+            "transition_requested",
+            actor_id,
+            changes={"target": target_stage or target_outcome},
+            ref_id=request.id,
+        )
+        return TransitionResult(request, False)
+
+    request = _new_request(inquiry, **common, status=RequestStatus.APPLIED)
+    db.add(request)
+    await db.flush()
+    await _apply_stage(db, inquiry, request, actor_id)
+    return TransitionResult(request, True)
+
+
+async def load_request(db: AsyncSession, request_id: UUID, *, for_update: bool = False):
+    query = select(TransitionRequest).where(TransitionRequest.id == request_id)
+    if for_update:
+        query = query.with_for_update()
+    request = await db.scalar(query)
+    if request is None:
+        raise not_found("Transition request")
+    return request
+
+
+async def decide(
+    db: AsyncSession,
+    acm_db: AsyncSession,
+    request_id: UUID,
+    *,
+    approve: bool,
+    reason: str,
+    actor_id: UUID,
+) -> TransitionResult:
+    request = await load_request(db, request_id, for_update=True)
+    if request.status != RequestStatus.PENDING:
+        raise CRMError(409, "not_pending", "This request is no longer pending.")
+    if request.requested_by == actor_id:
+        raise CRMError(403, "self_approval", "You cannot review your own request.")
+    reviewer_level = await access.role_level(acm_db, actor_id)
+    requester_level = await access.role_level(acm_db, request.requested_by)
+    if reviewer_level <= requester_level:
+        raise CRMError(
+            403, "insufficient_level", "Reviewer must hold a higher role level than the requester."
+        )
+
+    request.decided_by = actor_id
+    request.decided_at = utcnow()
+    request.decision_reason = reason
+
+    if not approve:
+        request.status = RequestStatus.REJECTED
+        await db.flush()
+        await history.record(
+            db,
+            request.inquiry_id,
+            "transition_rejected",
+            actor_id,
+            reason=reason,
+            changes={"target": request.target_stage or request.target_outcome},
+            ref_id=request.id,
+        )
+        return TransitionResult(request, False)
+
+    # Re-check everything under the inquiry lock: state, version, policy and evidence.
+    inquiry = await load_inquiry(db, request.inquiry_id, for_update=True)
+    stale = (
+        inquiry.version != request.expected_version
+        or inquiry.outcome != NA
+        or inquiry.stage != request.from_stage
+        or request.policy_version != POLICY_VERSION
+    )
+    if stale:
+        request.status = RequestStatus.STALE
+        await db.flush()
+        return TransitionResult(
+            request,
+            False,
+            CRMError(409, "stale_request", "The inquiry changed after this request was made."),
+        )
+    rule = rule_for(inquiry.stage, request.target_stage, request.target_outcome)
+    missing = (
+        ["edge_not_allowed"]
+        if rule is None
+        else await evaluate(db, inquiry, rule, request.evidence or {})
+    )
+    if missing:
+        request.status = RequestStatus.REJECTED
+        request.missing_tasks = missing
+        await db.flush()
+        return TransitionResult(
+            request,
+            False,
+            CRMError(
+                422,
+                "transition_incomplete",
+                "Required tasks or evidence are no longer satisfied.",
+                missing_tasks=missing,
+            ),
+        )
+
+    request.status = RequestStatus.APPROVED
+    await db.flush()
+    if request.target_outcome is not None:
+        await _apply_outcome(db, inquiry, request, actor_id)
+    else:
+        await _apply_stage(db, inquiry, request, actor_id)
+    return TransitionResult(request, True)
+
+
+async def reopen(
+    db: AsyncSession,
+    inquiry_id: UUID,
+    *,
+    actor_id: UUID,
+    target_stage: str,
+    reason: str,
+    expected_version: int,
+) -> TransitionResult:
+    inquiry = await load_inquiry(db, inquiry_id, for_update=True)
+    if inquiry.outcome == NA:
+        raise CRMError(409, "not_closed", "Only a closed inquiry can be reopened.")
+    check_version(inquiry, expected_version)
+    if target_stage not in STAGES:
+        raise CRMError(
+            422, "validation", "Invalid stage.", field_errors={"target_stage": "Unknown stage."}
+        )
+    request = _new_request(
+        inquiry,
+        kind=RequestKind.REOPEN,
+        target_stage=target_stage,
+        target_outcome=NA,
+        evidence={},
+        reason=reason,
+        actor_id=actor_id,
+        expected_version=expected_version,
+        status=RequestStatus.APPLIED,
+    )
+    db.add(request)
+    before = {
+        "outcome": inquiry.outcome,
+        "stage": inquiry.stage,
+        "closed_at": inquiry.closed_at,
+        "closed_by": inquiry.closed_by,
+        "close_reason_code": inquiry.close_reason_code,
+        "closure_remark": inquiry.closure_remark,
+        "order_reference": inquiry.order_reference,
+        "confirmed_amount": inquiry.confirmed_amount,
+    }
+    inquiry.outcome = NA
+    inquiry.stage = target_stage
+    inquiry.stage_entered_at = utcnow()
+    inquiry.closed_at = None
+    inquiry.closed_by = None
+    inquiry.close_reason_code = None
+    inquiry.closure_remark = None
+    inquiry.order_reference = None
+    inquiry.confirmed_amount = None
+    await db.flush()
+    await history.record(
+        db,
+        inquiry.id,
+        "reopened",
+        actor_id,
+        reason=reason,
+        changes={"before": before, "after": {"outcome": NA, "stage": target_stage}},
+        ref_id=request.id,
+    )
+    return TransitionResult(request, True)
+
+
+async def requirements(db: AsyncSession, inquiry: Inquiry) -> dict[str, Any]:
+    """Allowed destinations with their task checklist (evidence-only tasks show as pending)."""
+    calls = await count_eligible_calls(db, inquiry.id)
+    targets: list[dict[str, Any]] = []
+    if inquiry.outcome == NA:
+        for target_stage, target_outcome in allowed_targets(inquiry.stage):
+            rule = rule_for(inquiry.stage, target_stage, target_outcome)
+            assert rule is not None
+            missing = set(await evaluate(db, inquiry, rule, {}))
+            targets.append(
+                {
+                    "target_stage": target_stage,
+                    "target_outcome": target_outcome,
+                    "needs_approval": rule.needs_approval,
+                    "tasks": [
+                        {"id": task_id, "satisfied": task_id not in missing}
+                        for task_id, _check in rule.tasks
+                    ],
+                }
+            )
+    pending = await db.scalar(
+        select(TransitionRequest).where(
+            TransitionRequest.inquiry_id == inquiry.id,
+            TransitionRequest.status == RequestStatus.PENDING,
+        )
+    )
+    return {
+        "inquiry_id": inquiry.id,
+        "stage": inquiry.stage,
+        "outcome": inquiry.outcome,
+        "version": inquiry.version,
+        "policy_version": POLICY_VERSION,
+        "call_progress": {"eligible_calls": calls, "required": CALL_GATE},
+        "pending_request_id": pending.id if pending is not None else None,
+        "targets": targets,
+    }

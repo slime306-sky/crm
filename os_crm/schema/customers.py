@@ -1,0 +1,41 @@
+from datetime import datetime
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
+
+from os_crm.schema.common import LongText, ShortText
+
+
+class CustomerFields(BaseModel):
+    contact_person: ShortText | None = None
+    phone: str | None = Field(default=None, max_length=50)
+    email: EmailStr | None = None
+    area: ShortText | None = None
+    city: ShortText | None = None
+    state: ShortText | None = None
+    country: ShortText | None = None
+    site_address: LongText | None = None
+    customer_type: str | None = Field(default=None, max_length=100)
+    remark: LongText | None = None
+
+
+class CustomerCreate(CustomerFields):
+    name: str = Field(..., min_length=1, max_length=255)
+
+
+class CustomerUpdate(CustomerFields):
+    name: str | None = Field(default=None, min_length=1, max_length=255)
+    is_active: bool | None = None
+
+
+class CustomerResponse(CustomerCreate):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    customer_no: str
+    email: str | None = None
+    is_active: bool
+    origin: str
+    created_by: UUID | None
+    created_at: datetime
+    updated_at: datetime

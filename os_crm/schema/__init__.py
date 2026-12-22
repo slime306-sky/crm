@@ -1,0 +1,1 @@
+"""CRM Pydantic schemas."""

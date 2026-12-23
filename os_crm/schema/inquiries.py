@@ -18,6 +18,8 @@ class ProductLineIn(BaseModel):
 class ProductLineOut(ProductLineIn):
     model_config = ConfigDict(from_attributes=True)
 
+    id: UUID | None = None  # the sale line a complaint points at (sale_line_id)
+
 
 class InquiryFieldsIn(BaseModel):
     source_code: Code | None = None

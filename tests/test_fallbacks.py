@@ -118,3 +118,10 @@ async def test_loose_transition_inputs(env) -> None:
     assert decided.json()["status"] == "APPROVED"
     closed = env.client.get(f"/crm/inquiries/{iid}").json()
     assert (closed["outcome"], closed["close_reason_code"]) == ("LOS", "FINANCE")
+
+
+async def test_complaint_paths_without_crm_segment(env) -> None:
+    c = env.as_user("cmanager").client
+    assert c.get("/complaint-categories").json() == c.get("/crm/complaint-categories").json()
+    assert c.get("/complaint-settings").status_code == 200
+    assert c.get("/complaints").json()["total"] == 0

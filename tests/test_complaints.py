@@ -298,3 +298,10 @@ async def test_stale_version_409(env) -> None:
     stale = c.patch(f"/crm/complaints/{ticket['id']}",
                     json={"subject": "b", "expected_version": ticket["version"]})
     assert stale.status_code == 409 and stale.json()["code"] == "stale_version"
+
+
+async def test_sale_lines_expose_ids_for_complaint_intake(env) -> None:
+    sale = await make_cfm_sale(env)
+    env.as_user("cmanager")
+    detail = env.client.get(f"/crm/inquiries/{sale['sale_id']}").json()
+    assert [line["id"] for line in detail["products"]] == sale["line_ids"]

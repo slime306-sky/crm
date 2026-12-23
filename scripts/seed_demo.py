@@ -73,6 +73,39 @@ ROLE_PERMISSIONS: dict[str, list[str]] = {
     ],
 }
 
+_COMPLAINT_WORK = [
+    "crm.complaint.create",
+    "crm.complaint.read",
+    "crm.complaint.list",
+    "crm.complaint.handle",
+    "crm.complaint.report",
+]
+_COMPLAINT_ALL = [
+    *_COMPLAINT_WORK,
+    "crm.complaint.list.all",
+    "crm.complaint.manage.all",
+    "crm.complaint.assign",
+    "crm.complaint.reopen",
+    "crm.complaint.category.manage",
+    "crm.complaint.settings.manage",
+    "crm.complaint.report.all",
+]
+ROLE_PERMISSIONS["sales"] = [*ROLE_PERMISSIONS["sales"], *_COMPLAINT_WORK]
+ROLE_PERMISSIONS["ops"] = [*ROLE_PERMISSIONS["ops"], *_COMPLAINT_WORK]
+ROLE_PERMISSIONS["field"] = [
+    *ROLE_PERMISSIONS["field"],
+    "crm.complaint.create",
+    "crm.complaint.read",
+    "crm.complaint.list",
+]
+ROLE_PERMISSIONS["hr"] = [
+    *ROLE_PERMISSIONS["hr"],
+    "crm.complaint.read",
+    "crm.complaint.list.all",
+    "crm.complaint.report.all",
+]
+ROLE_PERMISSIONS["manager"] = [*ROLE_PERMISSIONS["manager"], *_COMPLAINT_ALL]
+
 ALL_CRM = sorted({p for names in ROLE_PERMISSIONS.values() for p in names} | {"crm.master.manage"})
 ROLE_PERMISSIONS["admin"] = ALL_CRM
 VERIFY = True
@@ -899,6 +932,411 @@ class Seeder:
         return self.customer_ids[i % len(self.customer_ids)]
 
 
+# --- complaints --------------------------------------------------------------------------
+
+PNG = b"\x89PNG\r\n\x1a\n" + bytes(64)
+HANDLERS = ("sales", "ops", "manager")
+
+
+class ComplaintSeeder(Seeder):
+    """Complaint management scenarios (spec 2026-12-23). Every call is a check."""
+
+    def __init__(self, users: dict[str, User], tag: str) -> None:
+        super().__init__(users, tag)
+        self.by_id = {u.id: u for u in users.values() if u.id}
+        self.categories = {
+            c["code"]: c
+            for c in users["manager"]
+            .get("/complaint-categories", "list complaint categories")
+            .json()
+        }
+
+    # --- helpers ---------------------------------------------------------------------
+
+    def cfm_sale(self, i: int, products: int = 2) -> dict:
+        inquiry = self.inquiry("sales", f"sale for complaints #{i}", customer_id=self._cid(20 + i))
+        self.walk("sales", inquiry["id"], "FFO", via_ung=False, products=products)
+        request = self.close(
+            "sales",
+            inquiry["id"],
+            "CFM",
+            {
+                "order_reference": f"PO-{self.tag}-C{i}",
+                "confirmed_amount": "125000",
+                "approval_evidence": "PO received",
+            },
+        )
+        self.decide("manager", request["id"], "approve")
+        sale = self.u["sales"].get(f"/inquiries/{inquiry['id']}", "read confirmed sale").json()
+        return sale
+
+    def ticket(
+        self, who: str, label: str, sale: dict | None, code: str, expect=201, headers=None, **fields
+    ) -> dict:
+        body = {
+            "customer_id": sale["customer"]["id"] if sale else self._cid(0),
+            "category_id": self.categories[code]["id"],
+            "subject": label,
+            "description": f"{label} [seed {self.tag}]",
+            "source_channel": self.next_code("COMPLAINT_CHANNEL"),
+        }
+        if sale:
+            body["sale_id"] = sale["id"]
+            if self.categories[code]["complaint_type"] == "PRODUCT":
+                body["product_id"] = sale["products"][0]["product_id"]
+                body["sale_line_id"] = sale["products"][0]["id"]
+        body.update(fields)
+        return (
+            self.u[who]
+            .post("/complaints", f"complaint: {label}", expect, json=body, headers=headers or {})
+            .json()
+        )
+
+    def owner(self, ticket: dict) -> User:
+        return self.by_id.get(ticket.get("assigned_employee_id")) or self.u["manager"]
+
+    def cver(self, who: User, tid: str) -> int:
+        return who.get(f"/complaints/{tid}", "read complaint").json()["version"]
+
+    def cmove(self, who: User, tid: str, phase: str, expect=200, **extra) -> dict:
+        return who.post(
+            f"/complaints/{tid}/transitions",
+            f"complaint → {phase}",
+            expect,
+            json={"target_phase": phase, "expected_version": self.cver(who, tid), **extra},
+        ).json()
+
+    def cpatch(self, who: User, tid: str, label: str, expect=200, **fields) -> dict:
+        return who.patch(
+            f"/complaints/{tid}",
+            label,
+            expect,
+            json={"expected_version": self.cver(who, tid), **fields},
+        ).json()
+
+    def cfeedback(self, who: User, tid: str, accepted: bool, rating=None, expect=200) -> dict:
+        return who.post(
+            f"/complaints/{tid}/feedback",
+            f"feedback accepted={accepted}",
+            expect,
+            json={
+                "response": "Customer confirms it works" if accepted else "Still faulty",
+                "rating": rating,
+                "resolution_accepted": accepted,
+                "received_at": ts(-0.01),
+                "expected_version": self.cver(who, tid),
+            },
+        ).json()
+
+    def work_to_feedback(self, tid: str, who: User) -> None:
+        self.cmove(who, tid, "problem")
+        self.cpatch(
+            who,
+            tid,
+            "investigation notes",
+            problem_notes="Inspected on site",
+            root_cause="Loose wiring at the terminal block",
+        )
+        self.cmove(who, tid, "solution")
+        self.cpatch(
+            who,
+            tid,
+            "solution details",
+            solution_details="Rewired and tested",
+            resolution_communicated_at=ts(-0.02),
+        )
+        self.cmove(who, tid, "feedback")
+
+    def settings_version(self) -> int:
+        return (
+            self.u["manager"]
+            .get("/complaint-settings", "read complaint settings")
+            .json()["version"]
+        )
+
+    def switch(self, enabled: bool) -> None:
+        self.u["manager"].patch(
+            "/complaint-settings",
+            f"auto-assignment {'ON' if enabled else 'OFF'}",
+            json={"auto_assignment_enabled": enabled, "expected_version": self.settings_version()},
+        )
+
+    # --- scenarios ---------------------------------------------------------------------
+
+    def run(self) -> None:
+        manager, field = self.u["manager"], self.u["field"]
+        print("\n== complaints: handler profiles, category mappings, switch ON")
+        for seq, name in enumerate(HANDLERS, start=1):
+            if self.u[name].id:
+                manager.call(
+                    "PUT",
+                    f"/complaint-settings/handlers/{self.u[name].id}",
+                    200,
+                    f"handler profile {name}",
+                    json={"display_name": name, "is_available": True, "assignment_sequence": seq},
+                )
+        handler_ids = [self.u[n].id for n in HANDLERS if self.u[n].id]
+        for code, category in self.categories.items():
+            manager.patch(
+                f"/complaint-categories/{category['id']}",
+                f"map handlers to {code}",
+                json={"handler_ids": handler_ids},
+            )
+        if not manager.get("/complaint-settings", "read switch").json()["auto_assignment_enabled"]:
+            self.switch(True)
+        manager.post(
+            "/complaint-categories",
+            "add category",
+            (201, 409),
+            json={
+                "code": "noise complaint",
+                "name": "Noise complaint",
+                "complaint_type": "product",
+                "handler_ids": handler_ids,
+            },
+        )
+
+        print("\n== complaints: confirmed sales to complain about")
+        sales = [self.cfm_sale(i, products=1 + i % 3) for i in range(3)]
+
+        print("\n== complaints: auto-routed tickets in every category")
+        tickets = []
+        for i, code in enumerate(self.categories):
+            sale = sales[i % len(sales)] if code != "OTHER" else None
+            t = self.ticket("field", f"{code.lower().replace('_', ' ')} report", sale, code)
+            CHECKS.record(f"{code} routed AUTO", t.get("assignment_mode") == "AUTO", str(t)[:200])
+            tickets.append(t)
+
+        print("\n== complaints: manual owner / ignored owner / missing sale")
+        manual = self.ticket(
+            "manager",
+            "manual to ops",
+            sales[0],
+            "INSTALLATION_ISSUE",
+            assigned_employee_id=self.u["ops"].id,
+        )
+        CHECKS.record("manual owner kept", manual.get("assignment_mode") == "MANUAL")
+        ignored = self.ticket(
+            "field",
+            "field picks owner",
+            sales[1],
+            "DELIVERY_DELAY",
+            assigned_employee_id=self.u["ops"].id,
+        )
+        CHECKS.record("field's owner choice ignored", ignored.get("assignment_mode") == "AUTO")
+        no_sale = self.ticket(
+            "field",
+            "invoice lost",
+            None,
+            "BILLING",
+            customer_id=sales[2]["customer"]["id"],
+            missing_sale_reason="customer cannot find the invoice",
+        )
+        r = self.cmove(self.owner(no_sale), no_sale["id"], "PROBLEM", expect=422)
+        CHECKS.record("missing sale blocks PROBLEM", r.get("missing_tasks") == ["sale"], str(r))
+        self.cpatch(field, no_sale["id"], "creator links the sale later", sale_id=sales[2]["id"])
+        self.cmove(self.owner(no_sale), no_sale["id"], "PROBLEM")
+
+        print("\n== complaints: idempotent create")
+        key = {"Idempotency-Key": f"seed-{self.tag}"}
+        first = self.ticket("field", "idempotent", sales[0], "WRONG_PRODUCT", headers=key)
+        again = self.ticket(
+            "field", "idempotent", sales[0], "WRONG_PRODUCT", expect=200, headers=key
+        )
+        CHECKS.record("replay returns same ticket", first.get("id") == again.get("id"))
+        self.ticket(
+            "field", "idempotent changed", sales[0], "WRONG_PRODUCT", expect=409, headers=key
+        )
+
+        print("\n== complaints: full lifecycle with a failed fix, attachment, closure")
+        t = tickets[0]
+        who = self.owner(t)
+        who.post(
+            f"/complaints/{t['id']}/attachments",
+            "attach photo",
+            201,
+            files={"file": ("defect.png", PNG, "image/png")},
+        )
+        who.post(
+            f"/complaints/{t['id']}/attachments",
+            "spoofed file refused",
+            422,
+            files={"file": ("defect.jpg", b"<html>not an image</html>", "image/jpeg")},
+        )
+        self.work_to_feedback(t["id"], who)
+        back = self.cfeedback(who, t["id"], False, rating=2)
+        CHECKS.record(
+            "unaccepted feedback → PROBLEM cycle 2",
+            (back.get("phase"), back.get("cycle_no")) == ("PROBLEM", 2),
+            str(back)[:200],
+        )
+        self.cpatch(
+            who,
+            t["id"],
+            "second investigation",
+            problem_notes="Faulty relay",
+            root_cause="Relay batch defect",
+        )
+        self.cmove(who, t["id"], "solution")
+        self.cpatch(
+            who,
+            t["id"],
+            "second solution",
+            solution_details="Relay replaced",
+            resolution_communicated_at=ts(-0.01),
+        )
+        self.cmove(who, t["id"], "feedback")
+        closed = self.cfeedback(who, t["id"], True, rating=4)
+        CHECKS.record("accepted feedback closes", closed.get("status") == "CLOSED")
+        self.cpatch(who, t["id"], "closed ticket rejects edits", expect=409, serial_no="X")
+
+        print("\n== complaints: reopen and re-close")
+        body = {"reason": "fault returned", "expected_version": self.cver(manager, t["id"])}
+        self.u["sales"].post(f"/complaints/{t['id']}/reopen", "sales cannot reopen", 403, json=body)
+        reopened = manager.post(
+            f"/complaints/{t['id']}/reopen", "manager reopens", 200, json=body
+        ).json()
+        CHECKS.record(
+            "reopened → PROBLEM, credit removed",
+            (reopened.get("phase"), reopened.get("credited_employee_id")) == ("PROBLEM", None),
+        )
+        self.cpatch(who, t["id"], "third investigation", problem_notes="Again", root_cause="Wear")
+        self.cmove(who, t["id"], "solution")
+        self.cpatch(
+            who,
+            t["id"],
+            "third solution",
+            solution_details="Unit replaced",
+            resolution_communicated_at=ts(-0.01),
+        )
+        self.cmove(who, t["id"], "feedback")
+        self.cfeedback(who, t["id"], True, rating=5)
+
+        print("\n== complaints: more closed tickets (every rating), some left mid-way")
+        for i, t in enumerate(tickets[1:5]):
+            who = self.owner(t)
+            self.work_to_feedback(t["id"], who)
+            self.cfeedback(who, t["id"], True, rating=1 + i)
+        self.cmove(self.owner(tickets[5]), tickets[5]["id"], "problem")
+
+        print("\n== complaints: gates")
+        g = tickets[6] if len(tickets) > 6 else manual
+        who = self.owner(g)
+        self.cmove(who, g["id"], "problem")
+        r = self.cmove(who, g["id"], "solution", expect=422)
+        CHECKS.record(
+            "SOLUTION lists missing notes",
+            r.get("missing_tasks") == ["problem_notes", "root_cause"],
+            str(r),
+        )
+        self.cmove(who, g["id"], "feedback", expect=422)
+
+        print("\n== complaints: reassignment")
+        manager.post(
+            f"/complaints/{manual['id']}/assign",
+            "reassign without reason refused",
+            422,
+            json={
+                "assigned_employee_id": self.u["sales"].id,
+                "expected_version": self.cver(manager, manual["id"]),
+            },
+        )
+        manager.post(
+            f"/complaints/{manual['id']}/assign",
+            "reassign to sales",
+            200,
+            json={
+                "assigned_employee_id": self.u["sales"].id,
+                "reason": "ops on leave",
+                "expected_version": self.cver(manager, manual["id"]),
+            },
+        )
+        field.post(
+            f"/complaints/{manual['id']}/assign",
+            "field cannot assign",
+            403,
+            json={"mode": "AUTO", "expected_version": self.cver(manager, manual["id"])},
+        )
+
+        print("\n== complaints: switch OFF → unassigned queue → reroute")
+        self.switch(False)
+        queued = [
+            self.ticket("field", f"queued #{i}", sales[i % 3], "FUNCTIONAL_DEFECT")
+            for i in range(3)
+        ]
+        CHECKS.record(
+            "switch OFF leaves unassigned",
+            all(q.get("assignment_mode") == "UNASSIGNED" for q in queued),
+        )
+        manager.post("/complaint-settings/reroute-unassigned", "reroute refused while OFF", 409)
+        self.switch(True)
+        done = manager.post("/complaint-settings/reroute-unassigned", "reroute backlog", 200).json()
+        CHECKS.record("backlog routed", done.get("still_unassigned") == 0, str(done))
+
+        print("\n== complaints: validation and permissions")
+        other_customer = self._cid(5)
+        self.ticket(
+            "field",
+            "sale of another customer",
+            sales[0],
+            "FUNCTIONAL_DEFECT",
+            expect=422,
+            customer_id=other_customer,
+        )
+        open_inquiry = self.inquiry("sales", "not a sale", customer_id=self._cid(6))
+        self.ticket(
+            "field",
+            "non-CFM sale refused",
+            None,
+            "DELIVERY_DELAY",
+            expect=422,
+            customer_id=self._cid(6),
+            sale_id=open_inquiry["id"],
+        )
+        self.ticket(
+            "field",
+            "future reported_at refused",
+            sales[0],
+            "BILLING",
+            expect=422,
+            reported_at=ts(3),
+        )
+        self.u["hr"].post(
+            "/complaints", "hr cannot create complaints", 403, json={"customer_id": self._cid(0)}
+        )
+        self.u["sales"].patch(
+            "/complaint-settings",
+            "sales cannot flip the switch",
+            403,
+            json={"auto_assignment_enabled": False, "expected_version": 1},
+        )
+        self.u["sales"].post(
+            "/complaint-categories",
+            "sales cannot add categories",
+            403,
+            json={"code": "X", "name": "X", "complaint_type": "SALES"},
+        )
+
+        print("\n== complaints: history, customer view, reports, fallbacks")
+        manager.get(f"/complaints/{tickets[0]['id']}/history", "ticket history")
+        manager.get(f"/complaints/{tickets[0]['id']}/feedback", "feedback cycles")
+        manager.get(f"/complaints/{tickets[0]['id']}/assignments", "assignment history")
+        customer = sales[0]["customer"]["id"]
+        all_rows = self.u["hr"].get(f"/customers/{customer}/complaints", "hr customer view")
+        own_rows = field.get(f"/customers/{customer}/complaints", "field customer view")
+        CHECKS.record("customer view scoped", own_rows.json()["total"] <= all_rows.json()["total"])
+        for group_by in ("category", "product", "customer", "channel", "assignee", "month"):
+            manager.get(
+                "/reports/complaints",
+                f"complaint report by {group_by}",
+                params={"group_by": group_by},
+            )
+        self.u["sales"].get("/reports/complaints", "sales complaint report (own)")
+        field.get("/reports/complaints", "field has no complaint report", 403)
+        manager.get("/complaints", "list unassigned (lenient)", params={"phase": "problem"})
+        manager.get(f"{manager.base}/crm/crm/complaints", "complaints on the canonical /crm path")
+
+
 # --- ACM role grants ---------------------------------------------------------------------
 
 
@@ -938,6 +1376,7 @@ def main() -> None:
     parser.add_argument("--insecure", action="store_true", help="skip TLS verification")
     parser.add_argument("--grant-roles", action="store_true")
     parser.add_argument("--only-checks", action="store_true")
+    parser.add_argument("--only-complaints", action="store_true")
     args = parser.parse_args()
 
     accounts = json.loads(open(args.accounts, encoding="utf-8").read())
@@ -949,10 +1388,13 @@ def main() -> None:
     if args.grant_roles:
         grant_roles(base, users["admin"], accounts)
 
-    seeder = Seeder(users, datetime.now(UTC).strftime("%m%d%H%M"))
-    if not args.only_checks:
-        seeder.bulk()
-    seeder.rules()
+    tag = datetime.now(UTC).strftime("%m%d%H%M")
+    if not args.only_complaints:
+        seeder = Seeder(users, tag)
+        if not args.only_checks:
+            seeder.bulk()
+        seeder.rules()
+    ComplaintSeeder(users, tag).run()
 
     print(f"\n{CHECKS.passed} passed, {len(CHECKS.failed)} failed")
     for name in CHECKS.failed:

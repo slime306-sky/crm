@@ -48,6 +48,60 @@ permissions. Behind Caddy the prefix is `/backend/lets/crm`.
 ¹ read: owner, or `crm.inquiry.list.all` / `crm.inquiry.manage.all` (plus one of `crm.inquiry.read`/`list`/`list.all`).
 ² act: owner, or `crm.inquiry.manage.all`.
 
+## Complaints
+
+### Permissions
+
+| Permission | Allows |
+|---|---|
+| `crm.complaint.create` | log tickets; read and (while in CREATE) edit and attach to tickets they created |
+| `crm.complaint.list` / `.list.all` | list own (created or assigned) / all tickets |
+| `crm.complaint.read` | read tickets they may see: history, feedback, assignments, attachments; customer complaint history |
+| `crm.complaint.handle` | be assignable; work tickets assigned to them |
+| `crm.complaint.manage.all` | work any ticket |
+| `crm.complaint.assign` | choose owners, reassign, auto-route one ticket or the unassigned backlog |
+| `crm.complaint.reopen` | reopen closed tickets |
+| `crm.complaint.category.manage` | categories and their product / handler mappings |
+| `crm.complaint.settings.manage` | auto-assignment switch, handler profiles |
+| `crm.complaint.report` / `.report.all` | complaint analytics, own / all |
+
+### Routes
+
+| Method | Path | Permission | Notes |
+|---|---|---|---|
+| POST | `/crm/complaints` | `create` | `{customer_id, category_id, subject, description, sale_id?, sale_line_id?, product_id?, missing_sale_reason?, serial_no?, batch_no?, reported_at?, source_channel?, assigned_employee_id?}`. Optional `Idempotency-Key` header: replay → `200` with the same ticket, different body → `409 idempotency_conflict`. Response adds `routing {mode, assigned_employee_id, candidates[]}`. `sale_line_id` is the `id` of a line in the sale inquiry's `products[]` |
+| GET | `/crm/complaints` | `list` / `.list.all` | Filters `status, phase, category_id, complaint_type, customer_id, sale_id, product_id, assigned_employee_id, unassigned, created_from, created_to, search`. Paged |
+| GET | `/crm/complaints/{id}` | `read` | |
+| PATCH | `/crm/complaints/{id}` | creator in CREATE, or worker | `expected_version` required. CREATE: intake fields. Any open phase: `category_id, serial_no, batch_no, source_channel`. PROBLEM: `problem_notes, root_cause, cause_unknown`. SOLUTION: `solution_details, resolution_communicated_at`. Other fields → `422 field_not_editable`. A category change revalidates the owner (pass `assigned_employee_id` to pick a new one, else the ticket becomes unassigned) |
+| POST | `/crm/complaints/{id}/assign` | `assign` | `{assigned_employee_id, reason}` (reason required when reassigning) or `{mode: "AUTO"}` (switch must be ON) |
+| GET | `/crm/complaints/{id}/assignments` | `read` | With ranking snapshots |
+| POST | `/crm/complaints/{id}/transitions` | worker | `{target_phase, reason?, solution_by?, expected_version}` |
+| POST | `/crm/complaints/{id}/feedback` | worker | `{response, rating 1–5?, resolution_accepted, received_at, expected_version}`. Only in FEEDBACK |
+| GET | `/crm/complaints/{id}/feedback` | `read` | All cycles |
+| POST | `/crm/complaints/{id}/reopen` | `reopen` | `{reason, expected_version}` → PROBLEM, new cycle, credit removed |
+| GET | `/crm/complaints/{id}/history` | `read` | Append-only |
+| POST / GET | `/crm/complaints/{id}/attachments` | creator in CREATE or worker / `read` | multipart `file`; images and PDF only (decided from content), 10 MB; OPEN tickets only |
+| GET / DELETE | `/crm/complaints/{id}/attachments/{aid}` | `read` / uploader or `manage.all` | download as attachment / hide (record and file kept) |
+| GET | `/crm/customers/{id}/complaints` | `read` | Tickets the caller may see, closed included |
+| GET / POST / PATCH | `/crm/complaint-categories[/{id}]` | read: any user; write: `category.manage` | `product_ids`, `handler_ids` replace the mappings; deactivate, never delete |
+| GET / PATCH | `/crm/complaint-settings` | `assign` or `settings.manage` / `settings.manage` | `{auto_assignment_enabled, expected_version}` |
+| GET / PUT | `/crm/complaint-settings/handlers[/{user_id}]` | `assign` or `settings.manage` / `settings.manage` | `{display_name?, is_available, assignment_sequence}` (unique, ≥1). GET adds `open_count`, `resolved_by_category` |
+| POST | `/crm/complaint-settings/reroute-unassigned` | `assign` | Auto-routes the unassigned backlog → `{routed, still_unassigned}` |
+| GET | `/crm/reports/complaints?group_by=category\|product\|customer\|channel\|assignee\|month` | `report` / `.report.all` | Per group: created, open, closed, avg/median resolution and closure hours, reopened, feedback count, average rating, acceptance rate. Plus `workload`, `unassigned_open`, `recurring` |
+
+Worker = the assigned handler holding `crm.complaint.handle`, or `crm.complaint.manage.all`.
+
+### Phase gates (missing items → `422 transition_incomplete` with `missing_tasks`)
+
+| Move | Needs |
+|---|---|
+| CREATE → PROBLEM | `owner`; `sale` when the category requires one; `sale_confirmed` (the linked inquiry is still CFM); PRODUCT: `product`, and `sale_line` when a sale is linked |
+| PROBLEM → SOLUTION | `problem_notes`, `root_cause` (with `cause_unknown = true` it holds the reason) |
+| SOLUTION → FEEDBACK | `solution_details`, `resolution_communicated_at`; records `solution_by` |
+| SOLUTION / FEEDBACK → PROBLEM | `reason` (from FEEDBACK starts a new cycle) |
+| feedback accepted | ticket closes; `credited_employee_id = solution_by` |
+| feedback not accepted | back to PROBLEM, new cycle |
+
 ## Lenient input (fallbacks)
 
 Stored codes are always upper case. Input is folded to that form instead of being rejected:
@@ -58,6 +112,7 @@ Stored codes are always upper case. Input is folded to that form instead of bein
 - **Decision**: `approve`/`approved`/`APPROVE`, `reject`/`rejected`.
 - **Evidence flags** (`contact_confirmed`, `meeting_completed`, `offer_acknowledged`): `true`, `"true"`, `"yes"`, `1`.
 - **Review queue** `status`: any case.
+- **Phases**: `problem`, `investigation` → `PROBLEM` etc.
 - **Path**: the standalone service also answers without the `/crm` segment, so `/backend/lets/crm/masters/source` works like `/backend/lets/crm/crm/masters/source`. Not applied in the monolith, where un-prefixed paths belong to other modules.
 
 ## Demo data

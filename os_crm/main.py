@@ -18,7 +18,17 @@ from os_crm.routes import (
     transitions_router,
 )
 
-_UNPREFIXED = ("masters", "customers", "inquiries", "transitions", "reports", "health")
+_UNPREFIXED = (
+    "masters",
+    "customers",
+    "inquiries",
+    "transitions",
+    "reports",
+    "health",
+    "complaints",
+    "complaint-categories",
+    "complaint-settings",
+)
 
 
 class CrmPrefixFallback:

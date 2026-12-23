@@ -74,10 +74,10 @@ async def build_complaint_report(
 
     feedback: dict[UUID, list[ComplaintFeedback]] = defaultdict(list)
     if tickets:
+        # A subquery, not an id list: asyncpg caps a statement at 32767 bind parameters.
+        ids = query.with_only_columns(Complaint.id).options().order_by(None).scalar_subquery()
         rows = await db.scalars(
-            select(ComplaintFeedback).where(
-                ComplaintFeedback.complaint_id.in_([t.id for t in tickets])
-            )
+            select(ComplaintFeedback).where(ComplaintFeedback.complaint_id.in_(ids))
         )
         for row in rows.all():
             feedback[row.complaint_id].append(row)

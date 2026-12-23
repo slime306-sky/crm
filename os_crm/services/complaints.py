@@ -303,6 +303,8 @@ async def update_complaint(
     new_owner = payload.assigned_employee_id
     if new_owner is not None and "category_id" not in changes:
         raise _invalid({"assigned_employee_id": "Use the assign endpoint to change the owner."})
+    if new_owner is not None and not await access.has(acm_db, actor_id, "crm.complaint.assign"):
+        raise access.forbidden()
 
     allowed = set(INTAKE_FIELDS) if complaint.phase == Phase.CREATE else set(ANY_PHASE_FIELDS)
     if complaint.phase == Phase.PROBLEM:

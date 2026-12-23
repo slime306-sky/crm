@@ -74,6 +74,7 @@ def create_app() -> FastAPI:
             "Authorization",
             "Content-Type",
             "X-Request-ID",
+            "Idempotency-Key",
         ],
         expose_headers=["X-Request-ID"],
     )

@@ -379,10 +379,14 @@ async def remove_attachment(
 ) -> Response:
     """Hide the file. The record and the stored file are kept for the audit trail."""
     actor = user_id_of(user)
-    await readable(db, acm_db, complaint_id, actor)
+    complaint = await readable(db, acm_db, complaint_id, actor)
     row = await _attachment(db, complaint_id, attachment_id)
-    if row.uploaded_by != actor and not await access.has(acm_db, actor, "crm.complaint.manage.all"):
-        raise forbidden()
+    if complaint.status == TicketStatus.CLOSED:
+        raise CRMError(409, "complaint_closed", "The complaint is closed.")
+    if not await access.has(acm_db, actor, "crm.complaint.manage.all"):
+        # The uploader, and only while they may still edit the ticket.
+        if row.uploaded_by != actor or not await access.can_edit_intake(acm_db, actor, complaint):
+            raise forbidden()
     row.removed_at = utcnow()
     row.removed_by = actor
     await complaint_history.record(

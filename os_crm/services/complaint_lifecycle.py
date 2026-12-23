@@ -44,11 +44,10 @@ def _closed_error() -> CRMError:
 
 
 async def _missing(db: AsyncSession, c: Complaint, target: str) -> list[str]:
-    missing: list[str] = []
+    # An unassigned ticket cannot move forward in any phase (spec §8).
+    missing: list[str] = ["owner"] if c.assigned_employee_id is None else []
     if target == Phase.PROBLEM and c.phase == Phase.CREATE:
         category = await db.get(ComplaintCategory, c.category_id)
-        if c.assigned_employee_id is None:
-            missing.append("owner")
         if c.sale_id is None:
             if category.requires_sale:
                 missing.append("sale")
@@ -157,6 +156,13 @@ async def record_feedback(
     ensure_version(c, expected_version)
     if c.phase != Phase.FEEDBACK:
         raise CRMError(422, "not_in_feedback", "Feedback can be recorded only in FEEDBACK.")
+    if c.assigned_employee_id is None:
+        raise CRMError(
+            422,
+            "transition_incomplete",
+            "Assign the complaint before recording feedback.",
+            missing_tasks=["owner"],
+        )
     if as_utc(received_at) > utcnow():
         raise CRMError(
             422,

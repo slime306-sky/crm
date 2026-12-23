@@ -5,7 +5,7 @@ from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
 from os_crm.normalize import normalize_code, normalize_phase
 from os_crm.schema.common import Code
@@ -132,6 +132,10 @@ INTAKE_FIELDS = frozenset(
 ANY_PHASE_FIELDS = frozenset({"category_id", "serial_no", "batch_no", "source_channel"})
 PROBLEM_FIELDS = frozenset({"problem_notes", "root_cause", "cause_unknown"})
 SOLUTION_FIELDS = frozenset({"solution_details", "resolution_communicated_at"})
+# Columns that are NOT NULL: an explicit null in a PATCH is a 422, not a database error.
+NOT_NULL_FIELDS = frozenset(
+    {"customer_id", "category_id", "subject", "description", "reported_at", "cause_unknown"}
+)
 
 
 class ComplaintUpdate(IntakeFields):
@@ -148,6 +152,15 @@ class ComplaintUpdate(IntakeFields):
     cause_unknown: bool | None = None
     solution_details: str | None = Field(default=None, max_length=10000)
     resolution_communicated_at: datetime | None = None
+
+    @model_validator(mode="after")
+    def _required_fields_not_null(self) -> "ComplaintUpdate":
+        nulled = sorted(
+            f for f in NOT_NULL_FIELDS & self.model_fields_set if getattr(self, f) is None
+        )
+        if nulled:
+            raise ValueError(f"Cannot be cleared: {', '.join(nulled)}.")
+        return self
 
 
 class AssignRequest(BaseModel):

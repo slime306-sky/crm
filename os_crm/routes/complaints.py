@@ -3,19 +3,21 @@
 from datetime import datetime
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Query, Response, status
+from fastapi import APIRouter, Depends, File, Header, Query, Response, UploadFile, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from os_acm.core.database import get_db as get_acm_db
 from os_crm.core.database import get_db
-from os_crm.model import ComplaintAssignment, ComplaintFeedback
+from os_crm.core.errors import CRMError, forbidden
+from os_crm.model import ComplaintAssignment, ComplaintAttachment, ComplaintFeedback, TicketStatus
 from os_crm.normalize import normalize_code, normalize_phase
 from os_crm.routes.deps import perm, user_id_of
 from os_crm.schema.common import Page
 from os_crm.schema.complaints import (
     AssignmentResponse,
     AssignRequest,
+    AttachmentResponse,
     ComplaintCreate,
     ComplaintCreated,
     ComplaintHistoryResponse,
@@ -26,8 +28,9 @@ from os_crm.schema.complaints import (
     ReopenRequest,
     TransitionRequest,
 )
-from os_crm.services import access, complaint_history, complaint_lifecycle
+from os_crm.services import access, complaint_files, complaint_history, complaint_lifecycle
 from os_crm.services import complaints as service
+from os_crm.services.history import utcnow
 
 router = APIRouter(prefix="/crm/complaints", tags=["crm-complaints"])
 reroute_router = APIRouter(prefix="/crm/complaint-settings", tags=["crm-complaints"])
@@ -279,6 +282,118 @@ async def reopen_complaint(
     )
     await db.commit()
     return await service.load_complaint(db, complaint_id)
+
+
+async def _attachment(db, complaint_id: UUID, attachment_id: UUID) -> ComplaintAttachment:
+    row = await db.get(ComplaintAttachment, attachment_id)
+    if row is None or row.complaint_id != complaint_id or row.removed_at is not None:
+        raise CRMError(404, "not_found", "Attachment not found.")
+    return row
+
+
+@router.post(
+    "/{complaint_id}/attachments",
+    response_model=AttachmentResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def upload_attachment(
+    complaint_id: UUID,
+    file: UploadFile = File(...),
+    user=Depends(_EDIT),
+    db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
+):
+    actor = user_id_of(user)
+    complaint = await readable(db, acm_db, complaint_id, actor)
+    if not await access.can_edit_intake(acm_db, actor, complaint):
+        raise forbidden()
+    if complaint.status == TicketStatus.CLOSED:
+        raise CRMError(409, "complaint_closed", "The complaint is closed.")
+    stored = await complaint_files.store(file, complaint_id)
+    row = ComplaintAttachment(
+        complaint_id=complaint_id,
+        stored_name=stored.stored_name,
+        filename=stored.filename,
+        content_type=stored.content_type,
+        size_bytes=stored.size_bytes,
+        sha256=stored.sha256,
+        uploaded_by=actor,
+        uploaded_at=utcnow(),
+    )
+    db.add(row)
+    try:
+        await db.flush()
+        await complaint_history.record(
+            db,
+            complaint_id,
+            "attachment_added",
+            actor,
+            changes={"attachment_id": row.id, "filename": row.filename},
+        )
+        await db.commit()
+    except BaseException:
+        complaint_files.discard(complaint_id, stored.stored_name)
+        raise
+    return row
+
+
+@router.get("/{complaint_id}/attachments", response_model=list[AttachmentResponse])
+async def list_attachments(
+    complaint_id: UUID,
+    user=Depends(_READ),
+    db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
+):
+    await readable(db, acm_db, complaint_id, user_id_of(user))
+    rows = await db.scalars(
+        select(ComplaintAttachment)
+        .where(
+            ComplaintAttachment.complaint_id == complaint_id,
+            ComplaintAttachment.removed_at.is_(None),
+        )
+        .order_by(ComplaintAttachment.uploaded_at, ComplaintAttachment.id)
+    )
+    return list(rows.all())
+
+
+@router.get("/{complaint_id}/attachments/{attachment_id}")
+async def download_attachment(
+    complaint_id: UUID,
+    attachment_id: UUID,
+    user=Depends(_READ),
+    db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
+):
+    await readable(db, acm_db, complaint_id, user_id_of(user))
+    row = await _attachment(db, complaint_id, attachment_id)
+    return complaint_files.download(complaint_id, row.stored_name, row.content_type, row.filename)
+
+
+@router.delete("/{complaint_id}/attachments/{attachment_id}", status_code=204)
+async def remove_attachment(
+    complaint_id: UUID,
+    attachment_id: UUID,
+    user=Depends(_EDIT),
+    db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
+) -> Response:
+    """Hide the file. The record and the stored file are kept for the audit trail."""
+    actor = user_id_of(user)
+    await readable(db, acm_db, complaint_id, actor)
+    row = await _attachment(db, complaint_id, attachment_id)
+    if row.uploaded_by != actor and not await access.has(acm_db, actor, "crm.complaint.manage.all"):
+        raise forbidden()
+    row.removed_at = utcnow()
+    row.removed_by = actor
+    await complaint_history.record(
+        db,
+        complaint_id,
+        "attachment_removed",
+        actor,
+        changes={"attachment_id": row.id, "filename": row.filename},
+    )
+    await db.commit()
+    return Response(status_code=204)
 
 
 @reroute_router.post("/reroute-unassigned")

@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -7,6 +8,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     app_env: str
     database_url: str = Field(validation_alias="CRM_DATABASE_URL")
+    upload_dir: Path = Field(default=Path("/app/uploads"), validation_alias="CRM_UPLOAD_DIR")
 
     model_config = SettingsConfigDict(
         env_file=(".env", "../.env"),

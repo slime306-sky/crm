@@ -280,3 +280,14 @@ class FeedbackResponse(BaseModel):
 class ReopenRequest(BaseModel):
     reason: str = Field(..., min_length=1, max_length=2000)
     expected_version: int = Field(..., ge=1)
+
+
+class AttachmentResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: UUID
+    filename: str
+    content_type: str
+    size_bytes: int
+    sha256: str
+    uploaded_by: UUID
+    uploaded_at: datetime

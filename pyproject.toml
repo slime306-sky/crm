@@ -54,7 +54,7 @@ known-first-party = ["os_auth", "os_acm", "os_crm"]
 [tool.ruff.lint.flake8-bugbear]
 extend-immutable-calls = [
     "fastapi.Depends", "fastapi.Security", "fastapi.Query", "fastapi.Path",
-    "fastapi.Body", "fastapi.Header", "fastapi.Cookie",
+    "fastapi.Body", "fastapi.Header", "fastapi.Cookie", "fastapi.File", "fastapi.Form",
     "os_auth.utils.acm.require_acm_permission",
     "os_acm.services.access.require_permission",
     "os_acm.integration.permissions.require_permission",

@@ -17,6 +17,7 @@ from os_crm.routes import (
     reports_router,
     transitions_router,
 )
+from os_crm.services.history import request_id_var
 
 _UNPREFIXED = (
     "masters",
@@ -83,6 +84,7 @@ def create_app() -> FastAPI:
     async def attach_request_id(request: Request, call_next):
         request_id = request.headers.get("x-request-id", str(uuid.uuid4()))[:100]
         request.state.request_id = request_id
+        request_id_var.set(request_id)
 
         response = await call_next(request)
         response.headers["x-request-id"] = request_id
@@ -97,7 +99,7 @@ def create_app() -> FastAPI:
         return await handler(
             request,
             CRMError(
-                409, "stale_version", "The inquiry was changed concurrently; reload and retry."
+                409, "stale_version", "The record was changed concurrently; reload and retry."
             ),
         )
 

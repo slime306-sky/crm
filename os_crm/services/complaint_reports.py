@@ -10,7 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from os_crm.model import Complaint, ComplaintFeedback, ComplaintType, TicketStatus
+from os_crm.model import Complaint, ComplaintFeedback, ComplaintHistory, ComplaintType, TicketStatus
 from os_crm.services.complaints import scope_filter
 from os_crm.services.history import as_utc
 
@@ -81,6 +81,18 @@ async def build_complaint_report(
         )
         for row in rows.all():
             feedback[row.complaint_id].append(row)
+        reopened_ids = set(
+            (
+                await db.scalars(
+                    select(ComplaintHistory.complaint_id)
+                    .where(ComplaintHistory.complaint_id.in_(ids))
+                    .where(ComplaintHistory.event_type == "reopened")
+                    .distinct()
+                )
+            ).all()
+        )
+    else:
+        reopened_ids = set()
 
     buckets: dict[str, list[Complaint]] = defaultdict(list)
     labels: dict[str, str] = {}
@@ -113,7 +125,7 @@ async def build_complaint_report(
                 "median_resolution_hours": med_res,
                 "avg_closure_hours": avg_close,
                 "median_closure_hours": med_close,
-                "reopened": sum(t.cycle_no > 1 for t in members),
+                "reopened": sum(t.id in reopened_ids for t in members),
                 "feedback_count": len(responses),
                 "avg_rating": round(mean(ratings), 2) if ratings else None,
                 "rating_count": len(ratings),

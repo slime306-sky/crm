@@ -1,7 +1,7 @@
 """Complaint tickets: intake validation, creation with routing, edits, assignment, listing."""
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any
 from uuid import UUID
 
@@ -36,7 +36,7 @@ from os_crm.schema.complaints import (
 from os_crm.services import access, complaint_history
 from os_crm.services.complaint_config import is_eligible, lock_routing
 from os_crm.services.complaint_routing import assign, auto_route, unassign
-from os_crm.services.history import as_utc, utcnow
+from os_crm.services.history import CLOCK_SKEW, as_utc, utcnow
 from os_crm.services.masters import validate_codes
 from os_crm.services.numbering import next_complaint_no
 
@@ -48,7 +48,8 @@ _LINK_FIELDS = {
     "product_id",
     "missing_sale_reason",
 }
-_CLOCK_SKEW = timedelta(minutes=5)
+# Copied from the sale line at link time; cleared together when the line goes away.
+_LINE_SNAPSHOT = ("sale_line_id", "sale_line_product_id", "sale_line_quantity", "sale_line_unit")
 
 
 def _invalid(field_errors: dict[str, str], message: str = "Invalid complaint.") -> CRMError:
@@ -70,7 +71,7 @@ def ensure_version(complaint: Complaint, expected: int) -> None:
 
 
 def _check_reported_at(value: datetime | None) -> None:
-    if value is not None and as_utc(value) > utcnow() + _CLOCK_SKEW:
+    if value is not None and as_utc(value) > utcnow() + CLOCK_SKEW:
         raise _invalid({"reported_at": "Cannot be in the future."})
 
 
@@ -90,8 +91,12 @@ async def validate_links(
     sale_line_id: UUID | None,
     product_id: UUID | None,
     missing_sale_reason: str | None,
+    check_sale_confirmed: bool = True,
 ) -> dict[str, Any]:
     """Check customer / sale / line / product against each other and the category.
+
+    ``check_sale_confirmed=False`` skips the CFM check for a sale already on the ticket: a
+    reopened inquiry must not block unrelated corrections (the PROBLEM gate still checks it).
 
     Returns the resolved ``product_id`` and the sale snapshot fields to store on the ticket.
     """
@@ -104,7 +109,7 @@ async def validate_links(
     if sale_id and sale is None:
         errors["sale_id"] = "Unknown sale."
     elif sale is not None:
-        if sale.outcome != "CFM":
+        if check_sale_confirmed and sale.outcome != "CFM":
             errors["sale_id"] = "Not a confirmed sale (the inquiry is not CFM)."
         elif customer is not None and sale.customer_id != customer.id:
             errors["sale_id"] = "The sale belongs to another customer."
@@ -182,6 +187,30 @@ class Created:
     replayed: bool = False
 
 
+async def find_replay(
+    db: AsyncSession, actor_id: UUID, idempotency_key: str, payload: ComplaintCreate
+) -> Complaint | None:
+    """The ticket this caller already created with this key, or None. 409 if it differs."""
+    existing = await db.scalar(
+        select(Complaint)
+        .where(Complaint.created_by == actor_id, Complaint.idempotency_key == idempotency_key)
+        .execution_options(populate_existing=True)
+    )
+    if existing is None:
+        return None
+    same = (existing.customer_id, existing.category_id, existing.subject, existing.description) == (
+        payload.customer_id,
+        payload.category_id,
+        payload.subject,
+        payload.description,
+    )
+    if not same:
+        raise CRMError(
+            409, "idempotency_conflict", "This Idempotency-Key was used for a different complaint."
+        )
+    return existing
+
+
 async def create_complaint(
     db: AsyncSession,
     acm_db: AsyncSession,
@@ -189,26 +218,8 @@ async def create_complaint(
     actor_id: UUID,
     idempotency_key: str | None,
 ) -> Created:
-    if idempotency_key:
-        existing = await db.scalar(
-            select(Complaint).where(
-                Complaint.created_by == actor_id, Complaint.idempotency_key == idempotency_key
-            )
-        )
-        if existing is not None:
-            same = (
-                existing.customer_id,
-                existing.category_id,
-                existing.subject,
-                existing.description,
-            ) == (payload.customer_id, payload.category_id, payload.subject, payload.description)
-            if not same:
-                raise CRMError(
-                    409,
-                    "idempotency_conflict",
-                    "This Idempotency-Key was used for a different complaint.",
-                )
-            return Created(existing, None, replayed=True)
+    if idempotency_key and (existing := await find_replay(db, actor_id, idempotency_key, payload)):
+        return Created(existing, None, replayed=True)
 
     category = await active_category(db, payload.category_id)
     _check_reported_at(payload.reported_at)
@@ -228,6 +239,9 @@ async def create_complaint(
         manual_owner = None  # only assigners choose owners; everyone else is routed
 
     settings = await lock_routing(db)
+    # Re-check under the lock: a twin request may have committed while this one waited.
+    if idempotency_key and (existing := await find_replay(db, actor_id, idempotency_key, payload)):
+        return Created(existing, None, replayed=True)
     if manual_owner is not None and not await is_eligible(db, acm_db, category.id, manual_owner):
         raise CRMError(422, "invalid_assignee", "That employee cannot handle this category.")
 
@@ -301,7 +315,7 @@ async def update_complaint(
         exclude_unset=True, exclude={"expected_version", "assigned_employee_id"}
     )
     new_owner = payload.assigned_employee_id
-    if new_owner is not None and "category_id" not in changes:
+    if new_owner is not None and changes.get("category_id") in (None, complaint.category_id):
         raise _invalid({"assigned_employee_id": "Use the assign endpoint to change the owner."})
     if new_owner is not None and not await access.has(acm_db, actor_id, "crm.complaint.assign"):
         raise access.forbidden()
@@ -349,13 +363,18 @@ async def update_complaint(
             sale_line_id=merged["sale_line_id"],
             product_id=merged["product_id"],
             missing_sale_reason=merged["missing_sale_reason"],
+            check_sale_confirmed=merged["sale_id"] != complaint.sale_id,
         )
         changes["product_id"] = snapshot.pop("product_id")
         if merged["sale_line_id"] != complaint.sale_line_id or "sale_id" in changes:
             changes.update(snapshot)
         if merged["sale_line_id"] is None:
-            changes["sale_line_id"] = None
+            for field in _LINE_SNAPSHOT:
+                changes[field] = None
 
+    if category_changed:
+        # Settings lock before the ticket row, the same order as assign and reroute (no deadlock).
+        await lock_routing(db)
     before = {field: getattr(complaint, field) for field in changes}
     for field, value in changes.items():
         setattr(complaint, field, value)
@@ -364,7 +383,6 @@ async def update_complaint(
     await db.flush()
 
     if category_changed:
-        await lock_routing(db)
         await complaint_history.record(
             db,
             complaint.id,

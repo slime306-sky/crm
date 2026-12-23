@@ -8,7 +8,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from os_crm.model import ComplaintHistory
-from os_crm.services.history import jsonable, utcnow
+from os_crm.services.history import jsonable, request_id_var, utcnow
 
 
 async def record(
@@ -28,7 +28,7 @@ async def record(
         occurred_at=utcnow(),
         changes=jsonable(changes) if changes is not None else None,
         reason=reason,
-        correlation_id=correlation_id,
+        correlation_id=correlation_id or request_id_var.get(),
     )
     db.add(event)
     await db.flush()

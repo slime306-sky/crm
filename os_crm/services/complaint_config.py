@@ -33,6 +33,12 @@ async def lock_routing(db: AsyncSession) -> ComplaintSettings:
     return settings
 
 
+async def read_settings(db: AsyncSession) -> ComplaintSettings:
+    """The settings row without locking it (falls back to the locking path if it is missing)."""
+    settings = await db.get(ComplaintSettings, 1)
+    return settings if settings is not None else await lock_routing(db)
+
+
 # --- categories ------------------------------------------------------------------------
 
 

@@ -1,4 +1,5 @@
-from datetime import UTC, date, datetime
+from contextvars import ContextVar
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
@@ -7,6 +8,12 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from os_crm.model import HistoryEvent
+
+# Client clocks may run a little ahead; times up to this far in the future count as "now".
+CLOCK_SKEW = timedelta(minutes=5)
+
+# The current request's X-Request-ID, set by the app middleware; history rows carry it.
+request_id_var: ContextVar[str | None] = ContextVar("crm_request_id", default=None)
 
 
 def utcnow() -> datetime:

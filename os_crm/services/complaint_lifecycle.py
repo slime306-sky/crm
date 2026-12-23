@@ -18,7 +18,7 @@ from os_crm.model import (
 from os_crm.services import access, complaint_history
 from os_crm.services.complaint_config import is_eligible, lock_routing
 from os_crm.services.complaints import ensure_version
-from os_crm.services.history import as_utc, utcnow
+from os_crm.services.history import CLOCK_SKEW, as_utc, utcnow
 
 _FORWARD = {
     Phase.CREATE: Phase.PROBLEM,
@@ -163,7 +163,7 @@ async def record_feedback(
             "Assign the complaint before recording feedback.",
             missing_tasks=["owner"],
         )
-    if as_utc(received_at) > utcnow():
+    if as_utc(received_at) > utcnow() + CLOCK_SKEW:
         raise CRMError(
             422,
             "validation",

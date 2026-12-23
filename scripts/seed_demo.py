@@ -22,6 +22,7 @@ import argparse
 import itertools
 import json
 import sys
+import uuid
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -1138,7 +1139,7 @@ class ComplaintSeeder(Seeder):
         self.cmove(self.owner(no_sale), no_sale["id"], "PROBLEM")
 
         print("\n== complaints: idempotent create")
-        key = {"Idempotency-Key": f"seed-{self.tag}"}
+        key = {"Idempotency-Key": f"seed-{self.tag}-{uuid.uuid4().hex[:12]}"}
         first = self.ticket("field", "idempotent", sales[0], "WRONG_PRODUCT", headers=key)
         again = self.ticket(
             "field", "idempotent", sales[0], "WRONG_PRODUCT", expect=200, headers=key

@@ -5,6 +5,7 @@ ignored. Only images and PDF are accepted. Files live under ``CRM_UPLOAD_DIR/com
 with random names and are never overwritten or served inline.
 """
 
+import asyncio
 import hashlib
 from dataclasses import dataclass
 from pathlib import Path
@@ -86,7 +87,7 @@ async def store(upload: UploadFile, complaint_id: UUID) -> StoredFile:
                 if len(head) < 16:
                     head += chunk[: 16 - len(head)]
                 hasher.update(chunk)
-                out.write(chunk)
+                await asyncio.to_thread(out.write, chunk)  # keep disk I/O off the event loop
         if size == 0:
             raise CRMError(422, "validation", "The file is empty.", field_errors={"file": "Empty."})
         content_type = detect_type(head)
@@ -95,7 +96,7 @@ async def store(upload: UploadFile, complaint_id: UUID) -> StoredFile:
                 422, "file_type_not_allowed", "Only images (JPEG, PNG, GIF, WEBP, HEIC) and PDF."
             )
         stored_name = f"{uuid4()}{_EXTENSIONS[content_type]}"
-        temporary.replace(directory / stored_name)
+        await asyncio.to_thread(temporary.replace, directory / stored_name)
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise

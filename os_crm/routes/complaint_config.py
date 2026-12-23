@@ -95,7 +95,8 @@ async def update_category(
 
 @settings_router.get("", response_model=SettingsResponse)
 async def get_settings(_user=Depends(_SETTINGS_READ), db: AsyncSession = Depends(get_db)):
-    return await config.lock_routing(db)
+    """A plain read: it must not queue behind routing (the lock is for writers)."""
+    return await config.read_settings(db)
 
 
 @settings_router.patch("", response_model=SettingsResponse)

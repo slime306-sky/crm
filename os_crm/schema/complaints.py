@@ -261,6 +261,7 @@ class ComplaintHistoryResponse(BaseModel):
     occurred_at: datetime
     changes: dict | None
     reason: str | None
+    correlation_id: str | None = None
 
 
 class TransitionRequest(BaseModel):

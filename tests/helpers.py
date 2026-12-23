@@ -19,8 +19,23 @@ from os_acm.model import Permission, Role, RolePermission, Service, UserRole
 from os_acm.services.access import get_current_user
 from os_crm.core.database import get_db
 from os_crm.main import app
-from os_crm.model import Base, LookupValue, Product
-from os_crm.seed_data import lookup_rows, product_rows
+from os_crm.model import Base, ComplaintCategory, ComplaintSettings, LookupValue, Product
+from os_crm.seed_data import complaint_category_rows, lookup_rows, product_rows, settings_row
+
+COMPLAINT_PERMS = [
+    "crm.complaint.create",
+    "crm.complaint.list",
+    "crm.complaint.list.all",
+    "crm.complaint.read",
+    "crm.complaint.handle",
+    "crm.complaint.manage.all",
+    "crm.complaint.assign",
+    "crm.complaint.reopen",
+    "crm.complaint.category.manage",
+    "crm.complaint.settings.manage",
+    "crm.complaint.report",
+    "crm.complaint.report.all",
+]
 
 ALL_PERMS = [
     "crm.customer.list",
@@ -42,6 +57,7 @@ ALL_PERMS = [
     "crm.report.read",
     "crm.report.read.all",
     "crm.master.manage",
+    *COMPLAINT_PERMS,
 ]
 
 SALES_PERMS = [
@@ -115,6 +131,8 @@ async def make_env(users: dict[str, tuple[int, list[str]]]) -> Env:
         await conn.run_sync(Base.metadata.create_all)
         await conn.execute(insert(LookupValue), lookup_rows())
         await conn.execute(insert(Product), product_rows())
+        await conn.execute(insert(ComplaintCategory), complaint_category_rows())
+        await conn.execute(insert(ComplaintSettings), [settings_row()])
     async with acm_engine.begin() as conn:
         await conn.run_sync(ACMBase.metadata.create_all)
     crm_factory = async_sessionmaker(crm_engine, expire_on_commit=False)

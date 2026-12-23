@@ -54,7 +54,19 @@ LOOKUPS: dict[str, list[str]] = {
     ],
     "UNIT": ["NOS", "SET", "INCH", "INCHES"],
     "CHANNEL": ["CALL", "WHATSAPP_MSG", "EMAIL", "VISIT", "MEETING"],
+    "COMPLAINT_CHANNEL": ["PHONE", "EMAIL", "IN PERSON", "WHATSAPP", "VISIT", "OTHER"],
 }
+
+# code, name, complaint_type, requires_sale (seed suggestions; managers configure the rest)
+COMPLAINT_CATEGORIES: list[tuple[str, str, str, bool]] = [
+    ("FUNCTIONAL_DEFECT", "Functional defect", "PRODUCT", True),
+    ("INSTALLATION_ISSUE", "Installation issue", "PRODUCT", True),
+    ("MISSING_DAMAGED", "Missing or damaged item", "PRODUCT", True),
+    ("WRONG_PRODUCT", "Wrong product delivered", "SALES", True),
+    ("DELIVERY_DELAY", "Delivery delay", "SALES", True),
+    ("BILLING", "Billing discrepancy", "SALES", True),
+    ("OTHER", "Other", "SALES", False),
+]
 
 PRODUCTS: list[tuple[str, str]] = [
     ("AAA", "LOW DUTY"),
@@ -76,3 +88,21 @@ def product_rows() -> list[dict[str, object]]:
         {"name": name, "duty": duty, "allowed_units": list(LOOKUPS["UNIT"]), "is_active": True}
         for name, duty in PRODUCTS
     ]
+
+
+def complaint_category_rows() -> list[dict[str, object]]:
+    return [
+        {
+            "code": code,
+            "name": name,
+            "complaint_type": kind,
+            "product_scope": "ALL",
+            "requires_sale": requires_sale,
+            "is_active": True,
+        }
+        for code, name, kind, requires_sale in COMPLAINT_CATEGORIES
+    ]
+
+
+def settings_row() -> dict[str, object]:
+    return {"id": 1, "auto_assignment_enabled": True, "version": 1}

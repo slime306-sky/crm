@@ -15,6 +15,7 @@ class LookupGroup:
     UNIT = "UNIT"
     CLOSE_REASON = "CLOSE_REASON"
     CHANNEL = "CHANNEL"
+    COMPLAINT_CHANNEL = "COMPLAINT_CHANNEL"
 
     ALL = (
         TYPE,
@@ -28,6 +29,7 @@ class LookupGroup:
         UNIT,
         CLOSE_REASON,
         CHANNEL,
+        COMPLAINT_CHANNEL,
     )
 
 

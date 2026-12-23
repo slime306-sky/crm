@@ -29,3 +29,18 @@ add_permission("crm.report.read", "Read CRM reports for own inquiries")
 add_permission("crm.report.read.all", "Read CRM reports for all inquiries")
 
 add_permission("crm.master.manage", "Manage CRM lookup values and products")
+
+add_permission(
+    "crm.complaint.create", "Log complaint tickets and edit their intake while in CREATE"
+)
+add_permission("crm.complaint.list", "List complaint tickets they created or are assigned")
+add_permission("crm.complaint.list.all", "List and read all complaint tickets")
+add_permission("crm.complaint.read", "Read complaint tickets they may see, with history and files")
+add_permission("crm.complaint.handle", "Be assignable and work complaint tickets assigned to them")
+add_permission("crm.complaint.manage.all", "Work any complaint ticket")
+add_permission("crm.complaint.assign", "Assign, reassign and auto-route complaint tickets")
+add_permission("crm.complaint.reopen", "Reopen closed complaint tickets")
+add_permission("crm.complaint.category.manage", "Manage complaint categories and mappings")
+add_permission("crm.complaint.settings.manage", "Manage auto-assignment and handler profiles")
+add_permission("crm.complaint.report", "Complaint analytics for own tickets")
+add_permission("crm.complaint.report.all", "Complaint analytics for all tickets")

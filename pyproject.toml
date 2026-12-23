@@ -17,6 +17,7 @@ dependencies = [
     "os-auth @ git+https://github.com/LA-Lets/auth.git@main",
     "pydantic-settings>=2.6,<3.0",
     "python-dotenv>=1.0,<2.0",
+    "python-multipart>=0.0.9",
     "sqlalchemy[asyncio]>=2.0,<3.0",
 ]
 

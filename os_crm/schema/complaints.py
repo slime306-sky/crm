@@ -248,3 +248,35 @@ class ComplaintHistoryResponse(BaseModel):
     occurred_at: datetime
     changes: dict | None
     reason: str | None
+
+
+class TransitionRequest(BaseModel):
+    target_phase: PhaseIn
+    reason: str | None = Field(default=None, max_length=2000)
+    solution_by: UUID | None = None
+    expected_version: int = Field(..., ge=1)
+
+
+class FeedbackCreate(BaseModel):
+    response: str = Field(..., min_length=1, max_length=5000)
+    rating: int | None = Field(default=None, ge=1, le=5)
+    resolution_accepted: bool
+    received_at: datetime
+    expected_version: int = Field(..., ge=1)
+
+
+class FeedbackResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: UUID
+    cycle_no: int
+    response: str
+    rating: int | None
+    resolution_accepted: bool
+    received_at: datetime
+    recorded_by: UUID
+    created_at: datetime
+
+
+class ReopenRequest(BaseModel):
+    reason: str = Field(..., min_length=1, max_length=2000)
+    expected_version: int = Field(..., ge=1)

@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from os_acm.core.database import get_db as get_acm_db
 from os_crm.core.database import get_db
-from os_crm.model import ComplaintAssignment
+from os_crm.model import ComplaintAssignment, ComplaintFeedback
 from os_crm.normalize import normalize_code, normalize_phase
 from os_crm.routes.deps import perm, user_id_of
 from os_crm.schema.common import Page
@@ -21,8 +21,12 @@ from os_crm.schema.complaints import (
     ComplaintHistoryResponse,
     ComplaintResponse,
     ComplaintUpdate,
+    FeedbackCreate,
+    FeedbackResponse,
+    ReopenRequest,
+    TransitionRequest,
 )
-from os_crm.services import access, complaint_history
+from os_crm.services import access, complaint_history, complaint_lifecycle
 from os_crm.services import complaints as service
 
 router = APIRouter(prefix="/crm/complaints", tags=["crm-complaints"])
@@ -188,6 +192,93 @@ async def complaint_history_route(
         offset=offset,
     )
     return {"items": rows, "total": total, "limit": limit, "offset": offset}
+
+
+@router.post("/{complaint_id}/transitions", response_model=ComplaintResponse)
+async def transition_complaint(
+    complaint_id: UUID,
+    payload: TransitionRequest,
+    user=Depends(_EDIT),
+    db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
+):
+    actor = user_id_of(user)
+    complaint = await readable(db, acm_db, complaint_id, actor)
+    await complaint_lifecycle.transition(
+        db,
+        acm_db,
+        complaint,
+        target_phase=payload.target_phase,
+        actor_id=actor,
+        reason=payload.reason,
+        expected_version=payload.expected_version,
+        solution_by=payload.solution_by,
+    )
+    await db.commit()
+    return await service.load_complaint(db, complaint_id)
+
+
+@router.post("/{complaint_id}/feedback", response_model=ComplaintResponse)
+async def record_feedback(
+    complaint_id: UUID,
+    payload: FeedbackCreate,
+    user=Depends(_EDIT),
+    db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
+):
+    """Accepted → the ticket closes; not accepted → back to PROBLEM in a new cycle."""
+    actor = user_id_of(user)
+    complaint = await readable(db, acm_db, complaint_id, actor)
+    await complaint_lifecycle.record_feedback(
+        db,
+        acm_db,
+        complaint,
+        response=payload.response,
+        rating=payload.rating,
+        accepted=payload.resolution_accepted,
+        received_at=payload.received_at,
+        actor_id=actor,
+        expected_version=payload.expected_version,
+    )
+    await db.commit()
+    return await service.load_complaint(db, complaint_id)
+
+
+@router.get("/{complaint_id}/feedback", response_model=list[FeedbackResponse])
+async def list_feedback(
+    complaint_id: UUID,
+    user=Depends(_READ),
+    db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
+):
+    await readable(db, acm_db, complaint_id, user_id_of(user))
+    rows = await db.scalars(
+        select(ComplaintFeedback)
+        .where(ComplaintFeedback.complaint_id == complaint_id)
+        .order_by(ComplaintFeedback.cycle_no, ComplaintFeedback.created_at)
+    )
+    return list(rows.all())
+
+
+@router.post("/{complaint_id}/reopen", response_model=ComplaintResponse)
+async def reopen_complaint(
+    complaint_id: UUID,
+    payload: ReopenRequest,
+    user=Depends(perm("crm.complaint.reopen")),
+    db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
+):
+    actor = user_id_of(user)
+    complaint = await readable(db, acm_db, complaint_id, actor)
+    await complaint_lifecycle.reopen(
+        db,
+        complaint,
+        actor_id=actor,
+        reason=payload.reason,
+        expected_version=payload.expected_version,
+    )
+    await db.commit()
+    return await service.load_complaint(db, complaint_id)
 
 
 @reroute_router.post("/reroute-unassigned")

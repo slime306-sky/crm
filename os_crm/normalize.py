@@ -139,3 +139,20 @@ def truthy(value: Any) -> bool:
     if isinstance(value, str):
         return value.strip().upper() in _TRUE
     return False
+
+
+_PHASE_ALIASES = {
+    "NEW": "CREATE",
+    "CREATED": "CREATE",
+    "INVESTIGATION": "PROBLEM",
+    "RESOLUTION": "SOLUTION",
+    "SOLVED": "SOLUTION",
+    "AWAITING_FEEDBACK": "FEEDBACK",
+}
+
+
+def normalize_phase(value: Any) -> Any:
+    """``problem`` → ``PROBLEM``; a few friendly aliases (``investigation`` → ``PROBLEM``)."""
+    if not isinstance(value, str):
+        return value
+    return _PHASE_ALIASES.get(_key(value), normalize_code(value))

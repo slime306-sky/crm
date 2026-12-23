@@ -1,0 +1,201 @@
+"""Complaint tickets (spec §10)."""
+
+from datetime import datetime
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Header, Query, Response, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from os_acm.core.database import get_db as get_acm_db
+from os_crm.core.database import get_db
+from os_crm.model import ComplaintAssignment
+from os_crm.normalize import normalize_code, normalize_phase
+from os_crm.routes.deps import perm, user_id_of
+from os_crm.schema.common import Page
+from os_crm.schema.complaints import (
+    AssignmentResponse,
+    AssignRequest,
+    ComplaintCreate,
+    ComplaintCreated,
+    ComplaintHistoryResponse,
+    ComplaintResponse,
+    ComplaintUpdate,
+)
+from os_crm.services import access, complaint_history
+from os_crm.services import complaints as service
+
+router = APIRouter(prefix="/crm/complaints", tags=["crm-complaints"])
+reroute_router = APIRouter(prefix="/crm/complaint-settings", tags=["crm-complaints"])
+
+_READ = perm(["crm.complaint.read", "crm.complaint.list.all"], condition="ANY")
+_LIST = perm(["crm.complaint.list", "crm.complaint.list.all"], condition="ANY")
+_EDIT = perm(
+    ["crm.complaint.create", "crm.complaint.handle", "crm.complaint.manage.all"],
+    condition="ANY",
+)
+
+
+async def readable(db, acm_db, complaint_id: UUID, user_id: UUID):
+    complaint = await service.load_complaint(db, complaint_id)
+    await access.require_read_complaint(acm_db, user_id, complaint)
+    return complaint
+
+
+@router.post("", response_model=ComplaintCreated, status_code=status.HTTP_201_CREATED)
+async def create_complaint(
+    payload: ComplaintCreate,
+    response: Response,
+    idempotency_key: str | None = Header(default=None, max_length=120),
+    user=Depends(perm("crm.complaint.create")),
+    db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
+) -> dict:
+    created = await service.create_complaint(db, acm_db, payload, user_id_of(user), idempotency_key)
+    await db.commit()
+    complaint = await service.load_complaint(db, created.complaint.id)
+    body = ComplaintResponse.model_validate(complaint).model_dump()
+    if created.replayed:
+        response.status_code = status.HTTP_200_OK
+        routing = {
+            "mode": complaint.assignment_mode,
+            "assigned_employee_id": complaint.assigned_employee_id,
+            "candidates": [],
+        }
+    else:
+        routing = created.routing
+    return {**body, "routing": routing}
+
+
+@router.get("", response_model=Page[ComplaintResponse])
+async def list_complaints(
+    status_: str | None = Query(default=None, alias="status"),
+    phase: str | None = None,
+    category_id: UUID | None = None,
+    complaint_type: str | None = None,
+    customer_id: UUID | None = None,
+    sale_id: UUID | None = None,
+    product_id: UUID | None = None,
+    assigned_employee_id: UUID | None = None,
+    unassigned: bool | None = None,
+    created_from: datetime | None = None,
+    created_to: datetime | None = None,
+    search: str | None = Query(default=None, max_length=100),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    user=Depends(_LIST),
+    db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
+) -> dict:
+    actor = user_id_of(user)
+    filters = service.ComplaintFilters(
+        status=normalize_code(status_),
+        phase=normalize_phase(phase),
+        category_id=category_id,
+        complaint_type=normalize_code(complaint_type),
+        customer_id=customer_id,
+        sale_id=sale_id,
+        product_id=product_id,
+        assigned_employee_id=assigned_employee_id,
+        unassigned=unassigned,
+        created_from=created_from,
+        created_to=created_to,
+        search=search,
+    )
+    see_all = await access.can_see_all_complaints(acm_db, actor)
+    rows, total = await service.list_complaints(
+        db, filters, scope_user=None if see_all else actor, limit=limit, offset=offset
+    )
+    return {"items": rows, "total": total, "limit": limit, "offset": offset}
+
+
+@router.get("/{complaint_id}", response_model=ComplaintResponse)
+async def get_complaint(
+    complaint_id: UUID,
+    user=Depends(_READ),
+    db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
+):
+    return await readable(db, acm_db, complaint_id, user_id_of(user))
+
+
+@router.patch("/{complaint_id}", response_model=ComplaintResponse)
+async def update_complaint(
+    complaint_id: UUID,
+    payload: ComplaintUpdate,
+    user=Depends(_EDIT),
+    db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
+):
+    actor = user_id_of(user)
+    complaint = await readable(db, acm_db, complaint_id, actor)
+    await service.update_complaint(db, acm_db, complaint, payload, actor)
+    await db.commit()
+    return await service.load_complaint(db, complaint_id)
+
+
+@router.post("/{complaint_id}/assign")
+async def assign_complaint(
+    complaint_id: UUID,
+    payload: AssignRequest,
+    user=Depends(perm("crm.complaint.assign")),
+    db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
+) -> dict:
+    complaint = await service.load_complaint(db, complaint_id)
+    routing = await service.assign_complaint(db, acm_db, complaint, payload, user_id_of(user))
+    await db.commit()
+    complaint = await service.load_complaint(db, complaint_id)
+    return {**ComplaintResponse.model_validate(complaint).model_dump(), "routing": routing}
+
+
+@router.get("/{complaint_id}/assignments", response_model=list[AssignmentResponse])
+async def list_assignments(
+    complaint_id: UUID,
+    user=Depends(_READ),
+    db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
+):
+    await readable(db, acm_db, complaint_id, user_id_of(user))
+    rows = await db.scalars(
+        select(ComplaintAssignment)
+        .where(ComplaintAssignment.complaint_id == complaint_id)
+        .order_by(ComplaintAssignment.assigned_at, ComplaintAssignment.id)
+    )
+    return list(rows.all())
+
+
+@router.get("/{complaint_id}/history", response_model=Page[ComplaintHistoryResponse])
+async def complaint_history_route(
+    complaint_id: UUID,
+    event_type: str | None = None,
+    date_from: datetime | None = None,
+    date_to: datetime | None = None,
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    user=Depends(_READ),
+    db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
+) -> dict:
+    await readable(db, acm_db, complaint_id, user_id_of(user))
+    rows, total = await complaint_history.list_history(
+        db,
+        complaint_id,
+        event_type=event_type,
+        date_from=date_from,
+        date_to=date_to,
+        limit=limit,
+        offset=offset,
+    )
+    return {"items": rows, "total": total, "limit": limit, "offset": offset}
+
+
+@reroute_router.post("/reroute-unassigned")
+async def reroute_unassigned(
+    user=Depends(perm("crm.complaint.assign")),
+    db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
+) -> dict:
+    result = await service.reroute_unassigned(db, acm_db, user_id_of(user))
+    await db.commit()
+    return result

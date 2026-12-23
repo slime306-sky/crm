@@ -1,12 +1,13 @@
 """Request and response shapes for complaint management."""
 
 from datetime import datetime
+from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
-from os_crm.normalize import normalize_code
+from os_crm.normalize import normalize_code, normalize_phase
 from os_crm.schema.common import Code
 
 ComplaintTypeIn = Annotated[Literal["PRODUCT", "SALES"], BeforeValidator(normalize_code)]
@@ -83,3 +84,167 @@ class HandlerResponse(BaseModel):
     assignment_sequence: int
     open_count: int
     resolved_by_category: dict[str, int]
+
+
+# --- tickets ---------------------------------------------------------------------------
+
+PhaseIn = Annotated[
+    Literal["CREATE", "PROBLEM", "SOLUTION", "FEEDBACK"], BeforeValidator(normalize_phase)
+]
+
+
+class IntakeFields(BaseModel):
+    sale_id: UUID | None = None
+    sale_line_id: UUID | None = None
+    product_id: UUID | None = None
+    missing_sale_reason: str | None = Field(default=None, max_length=2000)
+    serial_no: str | None = Field(default=None, max_length=120)
+    batch_no: str | None = Field(default=None, max_length=120)
+    reported_at: datetime | None = None
+    source_channel: Code | None = None
+
+
+class ComplaintCreate(IntakeFields):
+    customer_id: UUID
+    category_id: UUID
+    subject: str = Field(..., min_length=1, max_length=255)
+    description: str = Field(..., min_length=1, max_length=10000)
+    assigned_employee_id: UUID | None = None
+
+
+INTAKE_FIELDS = frozenset(
+    {
+        "customer_id",
+        "category_id",
+        "subject",
+        "description",
+        "sale_id",
+        "sale_line_id",
+        "product_id",
+        "missing_sale_reason",
+        "serial_no",
+        "batch_no",
+        "reported_at",
+        "source_channel",
+    }
+)
+# Corrections allowed in any open phase (category triggers owner revalidation).
+ANY_PHASE_FIELDS = frozenset({"category_id", "serial_no", "batch_no", "source_channel"})
+PROBLEM_FIELDS = frozenset({"problem_notes", "root_cause", "cause_unknown"})
+SOLUTION_FIELDS = frozenset({"solution_details", "resolution_communicated_at"})
+
+
+class ComplaintUpdate(IntakeFields):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_version: int = Field(..., ge=1)
+    customer_id: UUID | None = None
+    category_id: UUID | None = None
+    subject: str | None = Field(default=None, min_length=1, max_length=255)
+    description: str | None = Field(default=None, min_length=1, max_length=10000)
+    assigned_employee_id: UUID | None = None  # only with a category change
+    problem_notes: str | None = Field(default=None, max_length=10000)
+    root_cause: str | None = Field(default=None, max_length=10000)
+    cause_unknown: bool | None = None
+    solution_details: str | None = Field(default=None, max_length=10000)
+    resolution_communicated_at: datetime | None = None
+
+
+class AssignRequest(BaseModel):
+    assigned_employee_id: UUID | None = None
+    mode: Annotated[Literal["AUTO", "MANUAL"], BeforeValidator(normalize_code)] | None = None
+    reason: str | None = Field(default=None, max_length=2000)
+    expected_version: int = Field(..., ge=1)
+
+
+class CustomerRef(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: UUID
+    customer_no: str
+    name: str
+
+
+class CategoryRef(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: UUID
+    code: str
+    name: str
+
+
+class ComplaintResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    complaint_no: str
+    customer: CustomerRef
+    category: CategoryRef
+    customer_id: UUID
+    category_id: UUID
+    complaint_type: str
+    sale_id: UUID | None
+    sale_line_id: UUID | None
+    sale_inquiry_no: str | None
+    sale_line_product_id: UUID | None
+    sale_line_quantity: Decimal | None
+    sale_line_unit: str | None
+    missing_sale_reason: str | None
+    product_id: UUID | None
+    serial_no: str | None
+    batch_no: str | None
+    subject: str
+    description: str
+    reported_at: datetime
+    source_channel: str | None
+    created_by: UUID
+    assigned_employee_id: UUID | None
+    assignment_mode: str
+    assigned_at: datetime | None
+    phase: str
+    status: str
+    cycle_no: int
+    problem_notes: str | None
+    root_cause: str | None
+    cause_unknown: bool
+    solution_details: str | None
+    solution_by: UUID | None
+    solution_at: datetime | None
+    resolution_communicated_at: datetime | None
+    feedback_status: str | None
+    closed_at: datetime | None
+    closed_by: UUID | None
+    credited_employee_id: UUID | None
+    version: int
+    created_at: datetime
+    updated_at: datetime
+
+
+class RoutingResult(BaseModel):
+    mode: str
+    assigned_employee_id: UUID | None
+    candidates: list[dict]
+
+
+class ComplaintCreated(ComplaintResponse):
+    routing: RoutingResult
+
+
+class AssignmentResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: UUID
+    employee_id: UUID
+    mode: str
+    assigned_by: UUID | None
+    assigned_at: datetime
+    ended_at: datetime | None
+    reason: str | None
+    ranking: list[dict] | None
+
+
+class ComplaintHistoryResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: UUID
+    event_type: str
+    actor_id: UUID | None
+    occurred_at: datetime
+    changes: dict | None
+    reason: str | None

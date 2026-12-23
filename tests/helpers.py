@@ -7,7 +7,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
-from sqlalchemy import event, insert
+from sqlalchemy import event, func, insert
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -19,7 +19,14 @@ from os_acm.model import Permission, Role, RolePermission, Service, UserRole
 from os_acm.services.access import get_current_user
 from os_crm.core.database import get_db
 from os_crm.main import app
-from os_crm.model import Base, ComplaintCategory, ComplaintSettings, LookupValue, Product
+from os_crm.model import (
+    Base,
+    ComplaintCategory,
+    ComplaintHandler,
+    ComplaintSettings,
+    LookupValue,
+    Product,
+)
 from os_crm.seed_data import complaint_category_rows, lookup_rows, product_rows, settings_row
 
 COMPLAINT_PERMS = [
@@ -96,6 +103,8 @@ def _engine():
     @event.listens_for(engine.sync_engine, "connect")
     def _no_pysqlite_begin(dbapi_connection, _record):
         dbapi_connection.isolation_level = None
+        # Enforce foreign keys like PostgreSQL does (e.g. ON DELETE SET NULL).
+        dbapi_connection.execute("PRAGMA foreign_keys=ON")
 
     @event.listens_for(engine.sync_engine, "begin")
     def _emit_begin(connection):
@@ -244,3 +253,127 @@ def transition(env: Env, inquiry_id: str, *, stage=None, outcome=None, evidence=
             "evidence": evidence or {},
         },
     )
+
+
+async def make_cfm_sale(env: Env, customer: dict | None = None, products: int = 1) -> dict:
+    """Walk a new inquiry to a confirmed (CFM) sale. Returns ids for complaint tests.
+
+    Leaves the current user as it found it.
+    """
+    previous = env.current.get("id")
+    env.as_user("cmanager")
+    body = {"customer": customer} if customer else {}
+    inquiry = create_inquiry(env, **body)
+    iid = inquiry["id"]
+    log_calls(env, iid, 7)
+    email = {"channel": "EMAIL", "execution_status": "COMPLETED", "occurred_at": ts()}
+    assert env.client.post(f"/crm/inquiries/{iid}/activities", json=email).status_code == 201
+    for stage, evidence in (
+        ("UFA", {}),
+        ("I&M", {"appointment_at": ts(60), "contact_confirmed": True}),
+        ("FFI", {"meeting_completed": True, "requirement": "roof", "next_action": "quote"}),
+    ):
+        assert transition(env, iid, stage=stage, evidence=evidence).status_code == 200
+    names = ["AAA", "BBB", "CCC"][:products]
+    lines = [
+        {"product_id": str(await env.product_id(n)), "quantity": "2", "unit_code": "SET"}
+        for n in names
+    ]
+    patched = env.client.patch(
+        f"/crm/inquiries/{iid}", json={"expected_version": version(env, iid), "products": lines}
+    )
+    assert patched.status_code == 200, patched.text
+    quote = env.client.post(
+        f"/crm/inquiries/{iid}/quotations",
+        json={"lines": [{**line, "unit_price": "1000"} for line in lines]},
+    ).json()
+    env.client.post(
+        f"/crm/inquiries/{iid}/quotations/{quote['id']}/send", json={"sent_evidence": "mail"}
+    )
+    assert transition(env, iid, stage="OFR").status_code == 200
+    assert (
+        transition(
+            env, iid, stage="FFO", evidence={"offer_acknowledged": True, "next_action": "po"}
+        ).status_code
+        == 200
+    )
+    pending = transition(
+        env,
+        iid,
+        outcome="CFM",
+        evidence={"order_reference": "PO-T", "confirmed_amount": "2000", "approval_evidence": "PO"},
+    )
+    assert pending.status_code == 202, pending.text
+    env.as_user("admin")
+    decided = env.client.post(
+        f"/crm/transitions/{pending.json()['id']}/decision",
+        json={"decision": "approve", "reason": "ok"},
+    )
+    assert decided.status_code == 200, decided.text
+    sale = env.client.get(f"/crm/inquiries/{iid}").json()
+    env.current["id"] = previous
+    return {
+        "customer_id": sale["customer"]["id"],
+        "sale_id": iid,
+        "inquiry_no": sale["inquiry_no"],
+        "lines": [{"id": None, **line} for line in sale["products"]],
+        "line_ids": await _line_ids(env, iid),
+    }
+
+
+async def _line_ids(env: Env, inquiry_id: str) -> list[str]:
+    from sqlalchemy import select
+
+    from os_crm.model import InquiryProduct
+
+    async with env.crm() as db:
+        rows = await db.scalars(
+            select(InquiryProduct.id)
+            .where(InquiryProduct.inquiry_id == UUID(inquiry_id))
+            .order_by(InquiryProduct.created_at)
+        )
+        return [str(r) for r in rows.all()]
+
+
+async def make_handlers(env: Env, code: str = "FUNCTIONAL_DEFECT", names=("h1", "h2", "h3")):
+    """Give ``names`` handler profiles (sequence 1..n) and map them to category ``code``.
+
+    Returns the category id (str).
+    """
+    from sqlalchemy import select
+
+    from os_crm.model import ComplaintCategory
+    from os_crm.services.complaint_config import set_category_handlers, upsert_handler
+
+    async with env.crm() as db:
+        category = await db.scalar(select(ComplaintCategory).where(ComplaintCategory.code == code))
+        existing = await db.scalar(
+            select(func.coalesce(func.max(ComplaintHandler.assignment_sequence), 0))
+        )
+        for i, name in enumerate(names, start=1):
+            current = await db.scalar(
+                select(ComplaintHandler).where(ComplaintHandler.user_id == env.users[name])
+            )
+            seq = current.assignment_sequence if current else existing + i
+            await upsert_handler(
+                db,
+                env.users[name],
+                display_name=name,
+                is_available=True,
+                sequence=seq,
+                actor_id=None,
+            )
+        await set_category_handlers(db, category.id, [env.users[n] for n in names])
+        await db.commit()
+        return str(category.id)
+
+
+async def category_id(env: Env, code: str) -> str:
+    from sqlalchemy import select
+
+    from os_crm.model import ComplaintCategory
+
+    async with env.crm() as db:
+        return str(
+            await db.scalar(select(ComplaintCategory.id).where(ComplaintCategory.code == code))
+        )

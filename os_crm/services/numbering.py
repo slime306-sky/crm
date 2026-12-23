@@ -21,3 +21,7 @@ async def next_customer_no(db: AsyncSession) -> str:
 
 async def next_inquiry_no(db: AsyncSession, year: int) -> str:
     return f"INQ-{year}-{await next_value(db, f'inquiry-{year}'):05d}"
+
+
+async def next_complaint_no(db: AsyncSession) -> str:
+    return f"CMP-{await next_value(db, 'complaint'):06d}"

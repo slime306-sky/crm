@@ -7,6 +7,8 @@ from sqlalchemy.orm.exc import StaleDataError
 
 from os_crm.core.errors import CRMError, install_error_handlers
 from os_crm.routes import (
+    complaint_categories_router,
+    complaint_settings_router,
     customers_router,
     inquiries_router,
     masters_router,
@@ -96,6 +98,8 @@ def create_app() -> FastAPI:
     application.include_router(transitions_router)
     application.include_router(masters_router)
     application.include_router(reports_router)
+    application.include_router(complaint_categories_router)
+    application.include_router(complaint_settings_router)
     return application
 
 

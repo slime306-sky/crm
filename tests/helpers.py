@@ -37,6 +37,14 @@ COMPLAINT_PERMS = [
     "crm.complaint.report.all",
 ]
 
+HANDLER_PERMS = [
+    "crm.complaint.handle",
+    "crm.complaint.read",
+    "crm.complaint.list",
+    "crm.complaint.create",
+    "crm.complaint.report",
+]
+
 ALL_PERMS = [
     "crm.customer.list",
     "crm.customer.read",

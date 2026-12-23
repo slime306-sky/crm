@@ -10,7 +10,7 @@ from os_acm.core.database import get_db as get_acm_db
 from os_crm.core.database import get_db
 from os_crm.normalize import normalize_code
 from os_crm.routes.deps import perm, user_id_of
-from os_crm.services import access, reports
+from os_crm.services import access, complaint_reports, reports
 from os_crm.services.inquiries import InquiryFilters
 
 router = APIRouter(prefix="/crm/reports", tags=["crm-reports"])
@@ -54,4 +54,34 @@ async def inquiry_report(
         scope=None if see_all else actor,
         date_from=date_from,
         date_to=date_to,
+    )
+
+
+@router.get("/complaints")
+async def complaint_report(
+    group_by: Literal["category", "product", "customer", "channel", "assignee", "month"] = (
+        "category"
+    ),
+    date_from: datetime | None = None,
+    date_to: datetime | None = None,
+    category_id: UUID | None = None,
+    product_id: UUID | None = None,
+    complaint_type: str | None = None,
+    user=Depends(perm(["crm.complaint.report", "crm.complaint.report.all"], condition="ANY")),
+    db: AsyncSession = Depends(get_db),
+    acm_db: AsyncSession = Depends(get_acm_db),
+) -> dict:
+    actor = user_id_of(user)
+    see_all = await access.has(acm_db, actor, "crm.complaint.report.all")
+    return await complaint_reports.build_complaint_report(
+        db,
+        group_by=group_by,
+        filters=complaint_reports.ReportFilters(
+            date_from=date_from,
+            date_to=date_to,
+            category_id=category_id,
+            product_id=product_id,
+            complaint_type=normalize_code(complaint_type),
+        ),
+        scope_user=None if see_all else actor,
     )

@@ -157,6 +157,22 @@ async def list_documents(
     see_all = await access.can_see_all_documents(acm_db, actor) or await access.has(
         acm_db, actor, "crm.inquiry.list.all"
     )
+    allowed_unscoped: set[str] = set()
+    if not see_all:
+        if (
+            await access.has(acm_db, actor, "crm.invoice.read")
+            or await access.has(acm_db, actor, "crm.invoice.approve")
+            or await access.has(acm_db, actor, "crm.invoice.send")
+        ):
+            allowed_unscoped.add(DocumentType.INVOICE)
+        if (
+            await access.has(acm_db, actor, "crm.quotation.approve")
+            or await access.has(acm_db, actor, "crm.quotation.approve.l1")
+            or await access.has(acm_db, actor, "crm.quotation.approve.l2")
+            or await access.has(acm_db, actor, "crm.quotation.approve.finance")
+            or await access.has(acm_db, actor, "crm.quotation.approve.executive")
+        ):
+            allowed_unscoped.add(DocumentType.QUOTATION)
     rows, total = await doc_lifecycle.list_documents(
         db,
         org_id,
@@ -169,6 +185,7 @@ async def list_documents(
             search=search,
         ),
         scope_owner_id=None if see_all else actor,
+        allowed_unscoped_types=allowed_unscoped or None,
         limit=limit,
         offset=offset,
     )
@@ -596,6 +613,7 @@ async def send_revision(
         idempotency_key=idempotency_key,
         actor_id=actor,
         org_id=org_id,
+        auto_advance_inquiry=payload.auto_advance_inquiry,
     )
     await db.commit()
     rev = await doc_lifecycle.load_revision(db, revision_id, org_id)

@@ -861,6 +861,11 @@ async def decide_approval_step(
                 "reason": step.reason,
             },
         )
+        from os_crm.services.doc_lifecycle import cancel_pending_ofr_transition
+
+        await cancel_pending_ofr_transition(
+            db, document.inquiry_id, revision.id, f"Quotation rejected: {step.reason}"
+        )
         await db.flush()
         return StepDecisionOutcome(
             step=step,

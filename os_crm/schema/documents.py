@@ -43,6 +43,7 @@ class QuotationDraftCreate(BaseModel):
     template_version_id: UUID | None = None
     billing_overrides: BillingOverrideIn | None = None
     terms_snapshot: dict[str, Any] | None = None
+    auto_submit: bool = False
 
 
 class RevisionCreate(BaseModel):
@@ -100,6 +101,7 @@ class ApprovalStepDecisionIn(BaseModel):
 
 class SendRevisionIn(BaseModel):
     channels: list[Literal["EMAIL", "WHATSAPP"]] = Field(..., min_length=1, max_length=2)
+    auto_advance_inquiry: bool = False
 
 
 class CustomerDecisionIn(BaseModel):

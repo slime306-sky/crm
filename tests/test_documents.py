@@ -523,7 +523,8 @@ async def test_finalization_failure_recovery_and_independent_delivery_channels(e
     assert sdata["state"] == "APPROVED"
     assert sdata["job_status"] == "FINALIZATION_FAILED"
     assert "Simulated renderer outage" in sdata["revision"]["finalization_error"]
-    reserved_no = sdata["document_number"]
+    assert sdata["document_number"] is None
+    reserved_no = sdata["revision"]["reserved_document_number"]
     assert reserved_no is not None
 
     # Customer delivery and final download are blocked while APPROVED (unfinalized).
@@ -720,3 +721,207 @@ async def test_oms_and_tms_integration_interface_and_outbox(env) -> None:
         event_types=["quote.finalized", "quote.sent", "quote.accepted"]
     )
     assert remaining == []
+
+
+# --- Automatic Inquiry -> Quotation -> Approval -> OFR workflow & Bug Regressions ---------------
+
+
+async def _walk_to_ffi_with_product(env, pid: str) -> str:
+    from tests.helpers import log_calls, transition, ts, version
+
+    inq = create_inquiry(env)
+    iid = inq["id"]
+    log_calls(env, iid, 7)
+    env.client.post(
+        f"/crm/inquiries/{iid}/activities",
+        json={"channel": "EMAIL", "execution_status": "COMPLETED", "occurred_at": ts()},
+    )
+    assert transition(env, iid, stage="UFA").status_code == 200
+    assert (
+        transition(
+            env, iid, stage="I&M", evidence={"appointment_at": ts(60), "contact_confirmed": True}
+        ).status_code
+        == 200
+    )
+    assert (
+        transition(
+            env,
+            iid,
+            stage="FFI",
+            evidence={"meeting_completed": True, "requirement": "solar", "next_action": "quote"},
+        ).status_code
+        == 200
+    )
+    patch = env.client.patch(
+        f"/crm/inquiries/{iid}",
+        json={
+            "expected_version": version(env, iid),
+            "products": [{"product_id": pid, "quantity": "5", "unit_code": "SET"}],
+        },
+    )
+    assert patch.status_code == 200, patch.text
+    return iid
+
+
+async def test_inquiry_to_ofr_auto_generates_quotation_and_routes_to_approval(env) -> None:
+    from tests.helpers import transition
+
+    pid = await _set_product_price(env, "AAA", "1000.00", "18.00")
+    env.as_user("sales")
+
+    # 1) Moving FFI -> OFR with 8% discount auto-generates DRAFT + preview and routes to L1+L2 approval!
+    iid = await _walk_to_ffi_with_product(env, pid)
+    res = transition(
+        env,
+        iid,
+        stage="OFR",
+        evidence={
+            "quotation": {
+                "lines": [
+                    {
+                        "product_id": pid,
+                        "quantity": "5",
+                        "unit_code": "SET",
+                        "agreed_unit_price": "920.00",
+                    }
+                ]
+            }
+        },
+    )
+    assert res.status_code == 202, res.text
+    tr = res.json()
+    assert tr["status"] == "PENDING"
+    assert tr["evidence"]["auto_quotation"] is True
+    assert tr["evidence"]["quotation_status"] == "PENDING_APPROVAL"
+    rev_id = tr["evidence"]["quotation_revision_id"]
+
+    # Inquiry stays in FFI until approved & sent.
+    assert env.client.get(f"/crm/inquiries/{iid}").json()["stage"] == "FFI"
+    rev = env.client.get(f"/crm/revisions/{rev_id}").json()
+    assert rev["state"] == "PENDING_APPROVAL"
+    steps = rev["revision"]["approval_requests"][0]["steps"]
+    assert [s["role_scope"] for s in steps] == ["SALES_MANAGER", "DEPARTMENT_HEAD"]
+
+    # L1 approves, then L2 approves -> FINALIZED.
+    env.as_user("sales_mgr")
+    d1 = env.client.post(
+        f"/crm/approval-steps/{steps[0]['id']}/decision",
+        json={"decision": "approve", "expected_version": rev["row_version"], "reason": "L1 ok"},
+    )
+    assert d1.status_code == 200
+    env.as_user("dept_head")
+    d2 = env.client.post(
+        f"/crm/approval-steps/{steps[1]['id']}/decision",
+        json={"decision": "approve", "expected_version": d1.json()["row_version"], "reason": "L2 ok"},
+    )
+    assert d2.status_code == 200
+    assert d2.json()["state"] == "FINALIZED"
+
+    # Sending finalized quotation automatically advances Inquiry FFI -> OFR!
+    env.as_user("sales")
+    sent = env.client.post(f"/crm/revisions/{rev_id}/send", json={"channels": ["EMAIL"]})
+    assert sent.status_code == 202, sent.text
+    assert sent.json()["state"] == "SENT"
+    assert env.client.get(f"/crm/inquiries/{iid}").json()["stage"] == "OFR"
+
+    # 2) If an auto-generated quotation is rejected, pending FFI->OFR transition is released cleanly!
+    iid2 = await _walk_to_ffi_with_product(env, pid)
+    res2 = transition(
+        env,
+        iid2,
+        stage="OFR",
+        evidence={
+            "quotation": {
+                "lines": [
+                    {
+                        "product_id": pid,
+                        "quantity": "5",
+                        "unit_code": "SET",
+                        "agreed_unit_price": "920.00",
+                    }
+                ]
+            }
+        },
+    )
+    assert res2.status_code == 202
+    rev2_id = res2.json()["evidence"]["quotation_revision_id"]
+    rev2 = env.client.get(f"/crm/revisions/{rev2_id}").json()
+    step2_1 = rev2["revision"]["approval_requests"][0]["steps"][0]
+
+    env.as_user("sales_mgr")
+    rej = env.client.post(
+        f"/crm/approval-steps/{step2_1['id']}/decision",
+        json={"decision": "reject", "expected_version": rev2["row_version"], "reason": "Too low"},
+    )
+    assert rej.status_code == 200 and rej.json()["state"] == "REJECTED"
+    # Inquiry is no longer blocked by pending_exists!
+    env.as_user("sales")
+    req_info = env.client.get(f"/crm/inquiries/{iid2}/requirements").json()
+    assert req_info["pending_request_id"] is None
+
+    # 3) Within auto-approval threshold (0% disc) + auto_send=True moves FFI -> OFR in one call!
+    iid3 = await _walk_to_ffi_with_product(env, pid)
+    one_shot = transition(env, iid3, stage="OFR", evidence={"auto_send": True})
+    assert one_shot.status_code == 200, one_shot.text
+    assert one_shot.json()["status"] == "APPLIED"
+    assert one_shot.json()["evidence"]["quotation_status"] == "SENT"
+    assert env.client.get(f"/crm/inquiries/{iid3}").json()["stage"] == "OFR"
+
+    # 4) Direct POST /crm/inquiries/{id}/quotations with auto_submit=True works cleanly too.
+    iid4 = await _walk_to_ffi_with_product(env, pid)
+    auto_q = env.client.post(
+        f"/crm/inquiries/{iid4}/quotations",
+        json={
+            "lines": [
+                {
+                    "product_id": pid,
+                    "quantity": "5",
+                    "unit_code": "SET",
+                    "agreed_unit_price": "920.00",
+                }
+            ],
+            "auto_submit": True,
+        },
+    )
+    assert auto_q.status_code == 202, auto_q.text
+    assert auto_q.json()["state"] == "PENDING_APPROVAL"
+
+
+async def test_draft_description_edit_bumps_row_version_and_approver_lists_documents(env) -> None:
+    pid = await _set_product_price(env, "AAA", "1000.00", "0.00")
+    env.as_user("sales")
+    inq = create_inquiry(env)
+    q = _create_quote(env, inq["id"], pid, agreed_price="1000.00").json()
+    v1 = q["row_version"]
+
+    # Editing ONLY line description (totals unchanged) MUST bump row_version!
+    patched = env.client.patch(
+        f"/crm/revisions/{q['revision_id']}",
+        json={
+            "expected_version": v1,
+            "lines": [
+                {
+                    "product_id": pid,
+                    "quantity": "10",
+                    "unit_code": "SET",
+                    "agreed_unit_price": "1000.00",
+                    "description_snapshot": "Updated Custom Description",
+                }
+            ],
+        },
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["row_version"] == v1 + 1
+
+    # Stale v1 now fails with 409!
+    stale = env.client.patch(
+        f"/crm/revisions/{q['revision_id']}",
+        json={"expected_version": v1, "notes": "stale write"},
+    )
+    assert stale.status_code == 409
+
+    # Quotation approver (sales_mgr) can list quotations on GET /crm/documents even if not owner!
+    env.as_user("sales_mgr")
+    listed = env.client.get("/crm/documents", params={"type": "QUOTATION"}).json()
+    assert any(item["id"] == q["document_id"] for item in listed["items"])
+

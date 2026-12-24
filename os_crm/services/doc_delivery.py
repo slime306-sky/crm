@@ -376,6 +376,71 @@ async def _dispatch_single_delivery(
     return delivery
 
 
+async def _auto_advance_inquiry_to_ofr(
+    db: AsyncSession,
+    document: Document,
+    revision: DocumentRevision,
+    *,
+    actor_id: UUID,
+    force_if_ffi: bool = False,
+) -> None:
+    """When a quotation is SENT, complete any pending auto-quotation FFI->OFR transition."""
+    if document.doc_type != DocumentType.QUOTATION:
+        return
+    from os_crm.model import Inquiry, InquiryProduct, RequestStatus, TransitionRequest
+    from os_crm.policy import FFI, NA, OFR
+
+    inquiry = await db.scalar(
+        select(Inquiry).where(Inquiry.id == document.inquiry_id).with_for_update()
+    )
+    if inquiry is None or inquiry.outcome != NA or inquiry.stage != FFI:
+        return
+
+    pending = await db.scalar(
+        select(TransitionRequest)
+        .where(
+            TransitionRequest.inquiry_id == inquiry.id,
+            TransitionRequest.target_stage == OFR,
+            TransitionRequest.status == RequestStatus.PENDING,
+        )
+        .with_for_update()
+    )
+    if pending is None and not force_if_ffi:
+        return
+
+    has_products = await db.scalar(
+        select(InquiryProduct.id).where(InquiryProduct.inquiry_id == inquiry.id).limit(1)
+    )
+    if has_products is None:
+        return
+
+    now = utcnow()
+    if pending is not None:
+        pending.status = RequestStatus.APPROVED
+        pending.decided_by = actor_id
+        pending.decided_at = now
+        pending.decision_reason = "Quotation approved, finalized, and sent"
+
+    before = inquiry.stage
+    inquiry.stage = OFR
+    inquiry.stage_entered_at = now
+    await db.flush()
+    await history.record(
+        db,
+        inquiry.id,
+        "stage_changed",
+        actor_id,
+        changes={
+            "stage": {"before": before, "after": OFR},
+            "quotation_document_id": document.id,
+            "quotation_revision_id": revision.id,
+            "request_id": pending.id if pending is not None else None,
+        },
+        reason="Auto-advanced to OFR on quotation send",
+        ref_id=pending.id if pending is not None else revision.id,
+    )
+
+
 async def send_revision(
     db: AsyncSession,
     revision_id: UUID,
@@ -384,6 +449,7 @@ async def send_revision(
     idempotency_key: str | None,
     actor_id: UUID,
     org_id: UUID,
+    auto_advance_inquiry: bool = False,
 ) -> tuple[DocumentRevision, list[DocumentDelivery]]:
     """Send a FINALIZED/SENT/ACCEPTED revision across selected channels independently."""
     revision = await doc_lifecycle.load_revision(db, revision_id, org_id, for_update=True)
@@ -526,6 +592,9 @@ async def send_revision(
             },
             event_id=f"{ev_type}:{revision.id}",
         )
+        await _auto_advance_inquiry_to_ofr(
+            db, document, revision, actor_id=actor_id, force_if_ffi=auto_advance_inquiry
+        )
         await db.flush()
 
     return revision, deliveries
@@ -582,6 +651,9 @@ async def retry_delivery(
                 "channels": [delivery.channel],
             },
             event_id=f"{ev_type}:{revision.id}:{delivery.id}",
+        )
+        await _auto_advance_inquiry_to_ofr(
+            db, document, revision, actor_id=actor_id, force_if_ffi=False
         )
     await db.flush()
     return delivery

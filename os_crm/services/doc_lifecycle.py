@@ -293,9 +293,22 @@ async def _resolve_line_inputs(
     db: AsyncSession,
     raw_lines: list[dict[str, Any]],
 ) -> list[LineInput]:
+    from os_crm.normalize import normalize_code
+
     resolved: list[LineInput] = []
     for item in raw_lines:
-        product: Product = await get_active_product(db, item["product_id"], item["unit_code"])
+        raw_pid = item.get("product_id")
+        try:
+            pid = raw_pid if isinstance(raw_pid, UUID) else UUID(str(raw_pid))
+        except (ValueError, TypeError) as exc:
+            raise CRMError(
+                422,
+                "validation",
+                "Invalid product_id.",
+                field_errors={"product_id": "Must be a valid UUID."},
+            ) from exc
+        unit_code = normalize_code(item.get("unit_code")) or ""
+        product: Product = await get_active_product(db, pid, unit_code)
         # Authoritative price-list baseline: product.base_price wins when configured (> 0).
         master_base = (
             Decimal(str(product.base_price))
@@ -339,7 +352,7 @@ async def _resolve_line_inputs(
             LineInput(
                 product_id=product.id,
                 description_snapshot=desc,
-                unit_code=item["unit_code"],
+                unit_code=unit_code,
                 quantity=Decimal(str(item["quantity"])),
                 base_unit_price=base_price,
                 agreed_unit_price=agreed_price,
@@ -819,6 +832,7 @@ async def update_draft_revision(
         )
         _apply_computed_totals(revision, computed)
 
+    revision.updated_at = utcnow()
     await db.flush()
     inquiry_no = document.inquiry.inquiry_no if document.inquiry else None
     draft_file = await render_and_store_draft_preview(
@@ -966,13 +980,11 @@ async def finalize_revision(
             f"Only APPROVED revisions can be finalized (current state: {revision.status}).",
         )
 
-    # Reserve official document number once; retries reuse the exact same reserved identity.
+    # Reserve official document number once; bind document.document_number only upon FINALIZED.
     doc_number = document.document_number or revision.reserved_document_number
     if not doc_number:
         doc_number = await allocate_document_number(db, document.org_id, document.doc_type)
         revision.reserved_document_number = doc_number
-        if not document.document_number:
-            document.document_number = doc_number
         await db.flush()
 
     tpl_ver = await db.get(DocumentTemplateVersion, revision.template_version_id)
@@ -1153,8 +1165,39 @@ async def withdraw_revision(
         new_state=RevisionStatus.CANCELLED,
         metadata={"reason": revision.cancelled_reason},
     )
+    await cancel_pending_ofr_transition(
+        db,
+        revision.document.inquiry_id,
+        revision.id,
+        f"Quotation withdrawn: {revision.cancelled_reason}",
+    )
     await db.flush()
     return revision
+
+
+async def cancel_pending_ofr_transition(
+    db: AsyncSession, inquiry_id: UUID, revision_id: UUID, reason: str
+) -> None:
+    """Release any pending auto-quotation FFI->OFR transition waiting on this revision."""
+    from os_crm.model import RequestStatus, TransitionRequest
+
+    pending = list(
+        (
+            await db.scalars(
+                select(TransitionRequest).where(
+                    TransitionRequest.inquiry_id == inquiry_id,
+                    TransitionRequest.target_stage == "OFR",
+                    TransitionRequest.status == RequestStatus.PENDING,
+                )
+            )
+        ).all()
+    )
+    for req in pending:
+        ev = req.evidence or {}
+        if ev.get("auto_quotation") or str(ev.get("quotation_revision_id", "")) == str(revision_id):
+            req.status = RequestStatus.REJECTED
+            req.decision_reason = reason
+            req.decided_at = utcnow()
 
 
 async def cancel_or_void_revision(
@@ -1203,6 +1246,13 @@ async def cancel_or_void_revision(
         new_state=target,
         metadata={"reason": revision.cancelled_reason},
     )
+    if target == RevisionStatus.CANCELLED:
+        await cancel_pending_ofr_transition(
+            db,
+            document.inquiry_id,
+            revision.id,
+            f"Quotation cancelled: {revision.cancelled_reason}",
+        )
     await db.flush()
     return revision
 
@@ -1523,13 +1573,12 @@ async def create_invoice_from_quotation(
                 "Partial invoicing is disabled by configuration.",
             )
 
-    # Compute remaining billable quantities per product line (preserving accepted prices!).
-    billed_by_product: dict[UUID, Decimal] = {}
+    # Compute remaining billable quantities per (product_id, unit_code) preserving accepted prices!
+    billed_by_key: dict[tuple[UUID, str], Decimal] = {}
     for inv_rev in existing_invoice_revs:
         for li in inv_rev.line_items:
-            billed_by_product[li.product_id] = billed_by_product.get(
-                li.product_id, Decimal("0")
-            ) + Decimal(str(li.quantity))
+            key = (li.product_id, li.unit_code)
+            billed_by_key[key] = billed_by_key.get(key, Decimal("0")) + Decimal(str(li.quantity))
 
     # Build invoice line items strictly from accepted quotation snapshot prices.
     invoice_inputs: list[LineInput] = []
@@ -1538,8 +1587,12 @@ async def create_invoice_from_quotation(
 
     for qli in quote_rev.line_items:
         quoted_qty = Decimal(str(qli.quantity))
-        already_billed = billed_by_product.get(qli.product_id, Decimal("0"))
-        remaining_qty = quoted_qty - already_billed
+        line_key = (qli.product_id, qli.unit_code)
+        already_billed = billed_by_key.get(line_key, Decimal("0"))
+        remaining_qty = max(Decimal("0"), quoted_qty - already_billed)
+        # Consume from already_billed if multiple lines share the same (product_id, unit_code).
+        if already_billed > 0:
+            billed_by_key[line_key] = max(Decimal("0"), already_billed - quoted_qty)
         if line_quantities is not None:
             requested = line_quantities.get(qli.product_id, Decimal("0"))
             if requested == 0:
@@ -1677,6 +1730,7 @@ async def list_documents(
     filters: DocumentFilters,
     *,
     scope_owner_id: UUID | None = None,
+    allowed_unscoped_types: set[str] | None = None,
     limit: int = 50,
     offset: int = 0,
 ) -> tuple[list[Document], int]:
@@ -1707,9 +1761,12 @@ async def list_documents(
             Document.document_number.ilike(like) | Document.user_document_name.ilike(like)
         )
     if scope_owner_id is not None:
-        query = query.join(Inquiry, Inquiry.id == Document.inquiry_id).where(
-            (Document.created_by == scope_owner_id) | (Inquiry.owner_id == scope_owner_id)
-        )
+        query = query.join(Inquiry, Inquiry.id == Document.inquiry_id)
+        owner_cond = (Document.created_by == scope_owner_id) | (Inquiry.owner_id == scope_owner_id)
+        if allowed_unscoped_types:
+            query = query.where(owner_cond | Document.doc_type.in_(sorted(allowed_unscoped_types)))
+        else:
+            query = query.where(owner_cond)
     if filters.status:
         query = query.join(
             DocumentRevision, DocumentRevision.id == Document.current_revision_id

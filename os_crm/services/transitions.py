@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from os_crm.core.errors import CRMError, not_found
 from os_crm.model import (
+    DEFAULT_ORG_ID,
     Document,
     DocumentRevision,
     DocumentType,
@@ -18,12 +19,15 @@ from os_crm.model import (
     QuotationStatus,
     RequestKind,
     RequestStatus,
+    RevisionStatus,
     TransitionRequest,
 )
 from os_crm.policy import (
     CALL_GATE,
     CFM,
+    FFI,
     NA,
+    OFR,
     POLICY_VERSION,
     STAGES,
     allowed_targets,
@@ -163,6 +167,111 @@ async def _apply_outcome(
     )
 
 
+async def _auto_generate_and_submit_quotation_for_ofr(
+    db: AsyncSession,
+    inquiry: Inquiry,
+    evidence: dict[str, Any],
+    *,
+    actor_id: UUID,
+    org_id: UUID,
+) -> tuple[Document, DocumentRevision, bool] | None:
+    """When FFI -> OFR is requested with no quotation yet, auto-create DRAFT + submit for approval.
+
+    Returns ``(document, revision, sent_ok)`` or ``None`` if auto-generation is skipped (e.g.,
+    a manual draft already exists without ``auto_submit=True`` or products have no prices yet).
+    """
+    from datetime import date
+
+    from os_crm.services import doc_delivery, doc_lifecycle
+
+    if evidence.get("auto_generate_quotation") is False:
+        return None
+
+    existing_doc = await db.scalar(
+        select(Document).where(
+            Document.inquiry_id == inquiry.id,
+            Document.doc_type == DocumentType.QUOTATION,
+            Document.org_id == org_id,
+        )
+    )
+    if existing_doc is not None:
+        # Respect manual drafts unless caller explicitly opts into auto_submit.
+        if not evidence.get("auto_submit"):
+            return None
+        cur_rev = (
+            await doc_lifecycle.load_revision(db, existing_doc.current_revision_id, org_id)
+            if existing_doc.current_revision_id
+            else None
+        )
+        if cur_rev is None or cur_rev.status != RevisionStatus.DRAFT:
+            return None
+        rev, ready = await doc_lifecycle.submit_revision(
+            db, cur_rev.id, expected_version=cur_rev.row_version, actor_id=actor_id, org_id=org_id
+        )
+        doc = existing_doc
+    else:
+        q_cfg = evidence.get("quotation") if isinstance(evidence.get("quotation"), dict) else {}
+        raw_lines = q_cfg.get("lines")
+        valid_until_raw = q_cfg.get("valid_until")
+        valid_until = (
+            date.fromisoformat(valid_until_raw)
+            if isinstance(valid_until_raw, str) and valid_until_raw.strip()
+            else None
+        )
+        doc_disc = Decimal(str(q_cfg.get("document_discount_amount", "0.00")))
+        async with db.begin_nested():
+            doc, rev = await doc_lifecycle.create_quotation(
+                db,
+                inquiry,
+                lines=raw_lines,
+                currency=q_cfg.get("currency"),
+                document_discount_amount=doc_disc,
+                valid_until=valid_until,
+                payment_terms=q_cfg.get("payment_terms"),
+                notes=q_cfg.get("notes"),
+                user_document_name=q_cfg.get("user_document_name")
+                or f"Auto Quotation ({inquiry.inquiry_no})",
+                template_version_id=(
+                    UUID(str(q_cfg["template_version_id"]))
+                    if q_cfg.get("template_version_id")
+                    else None
+                ),
+                billing_overrides=q_cfg.get("billing_overrides"),
+                terms_snapshot=q_cfg.get("terms_snapshot"),
+                actor_id=actor_id,
+                org_id=org_id,
+            )
+            if Decimal(str(rev.grand_total or 0)) <= 0:
+                # Products lack master price; let normal missing_tasks=['sent_quotation'] fire.
+                await db.rollback()
+                return None
+        rev, ready = await doc_lifecycle.submit_revision(
+            db, rev.id, expected_version=rev.row_version, actor_id=actor_id, org_id=org_id
+        )
+
+    sent_ok = False
+    if ready:
+        rev, finalized = await doc_lifecycle.finalize_revision(
+            db, rev.id, org_id=org_id, actor_id=actor_id
+        )
+        if finalized and (evidence.get("auto_send") or evidence.get("channels")):
+            channels = evidence.get("channels") or ["EMAIL"]
+            try:
+                rev, _deliveries = await doc_delivery.send_revision(
+                    db,
+                    rev.id,
+                    channels=list(channels),
+                    idempotency_key=f"auto-ofr-{rev.id}",
+                    actor_id=actor_id,
+                    org_id=org_id,
+                )
+                sent_ok = rev.status == RevisionStatus.SENT
+            except CRMError:
+                # Keep the finalized quotation intact even if customer lacks channel contact.
+                sent_ok = False
+    return doc, rev, sent_ok
+
+
 async def request_transition(
     db: AsyncSession,
     acm_db: AsyncSession,
@@ -174,6 +283,7 @@ async def request_transition(
     evidence: dict[str, Any],
     reason: str | None,
     expected_version: int,
+    org_id: UUID = DEFAULT_ORG_ID,
 ) -> TransitionResult:
     inquiry = await load_inquiry(db, inquiry_id, for_update=True)
     await access.require_act_on_inquiry(acm_db, actor_id, inquiry)
@@ -211,6 +321,46 @@ async def request_transition(
         )
 
     missing = await evaluate(db, inquiry, rule, evidence)
+    if inquiry.stage == FFI and target_stage == OFR and missing == ["sent_quotation"]:
+        auto_out = await _auto_generate_and_submit_quotation_for_ofr(
+            db, inquiry, evidence, actor_id=actor_id, org_id=org_id
+        )
+        if auto_out is not None:
+            doc, rev, sent_ok = auto_out
+            enriched_evidence = {
+                **evidence,
+                "auto_quotation": True,
+                "quotation_document_id": str(doc.id),
+                "quotation_revision_id": str(rev.id),
+                "quotation_status": rev.status,
+            }
+            common["evidence"] = enriched_evidence
+            if sent_ok:
+                # Quotation was auto-approved, finalized, and sent -> apply FFI -> OFR now!
+                request = _new_request(inquiry, **common, status=RequestStatus.APPLIED)
+                db.add(request)
+                await db.flush()
+                await _apply_stage(db, inquiry, request, actor_id)
+                return TransitionResult(request, True)
+            # Waiting for approval (PENDING_APPROVAL) or customer send (FINALIZED) -> 202 PENDING.
+            request = _new_request(inquiry, **common, status=RequestStatus.PENDING)
+            db.add(request)
+            await db.flush()
+            await history.record(
+                db,
+                inquiry.id,
+                "transition_requested",
+                actor_id,
+                changes={
+                    "target": OFR,
+                    "quotation_document_id": doc.id,
+                    "quotation_revision_id": rev.id,
+                    "quotation_status": rev.status,
+                },
+                ref_id=request.id,
+            )
+            return TransitionResult(request, False)
+
     if missing:
         request = _new_request(inquiry, **common, status=RequestStatus.REJECTED, missing=missing)
         db.add(request)

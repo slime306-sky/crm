@@ -260,6 +260,7 @@ async def list_quotations(
 async def create_quotation(
     inquiry_id: UUID,
     payload: QuotationDraftCreate,
+    response: Response,
     user=Depends(perm("crm.quotation.manage")),
     org_id: UUID = Depends(get_org_id),
     db: AsyncSession = Depends(get_db),
@@ -288,8 +289,27 @@ async def create_quotation(
         org_id=org_id,
     )
     await db.commit()
+
+    job_status = "PREVIEW_READY"
+    if payload.auto_submit:
+        rev, ready = await doc_lifecycle.submit_revision(
+            db, rev.id, expected_version=rev.row_version, actor_id=actor, org_id=org_id
+        )
+        await db.commit()
+        if ready:
+            rev, finalized = await doc_lifecycle.finalize_revision(
+                db, rev.id, org_id=org_id, actor_id=actor
+            )
+            await db.commit()
+            job_status = "FINALIZED" if finalized else "FINALIZATION_FAILED"
+            if not finalized:
+                response.status_code = status.HTTP_202_ACCEPTED
+        else:
+            job_status = "PENDING_APPROVAL"
+            response.status_code = status.HTTP_202_ACCEPTED
+
     rev = await doc_lifecycle.load_revision(db, rev.id, org_id)
-    return _command_response(rev.document, rev, job_status="PREVIEW_READY")
+    return _command_response(rev.document, rev, job_status=job_status)
 
 
 # --- lifecycle ----------------------------------------------------------------------------
@@ -312,10 +332,11 @@ async def request_transition(
     payload: TransitionCreate,
     response: Response,
     user=Depends(perm("crm.inquiry.transition")),
+    org_id: UUID = Depends(get_org_id),
     db: AsyncSession = Depends(get_db),
     acm_db: AsyncSession = Depends(get_acm_db),
 ):
-    """200 = applied, 202 = waiting for reviewer approval."""
+    """200 = applied, 202 = waiting for reviewer approval or quotation approval/send."""
     result = await transitions.request_transition(
         db,
         acm_db,
@@ -326,6 +347,7 @@ async def request_transition(
         evidence=payload.evidence,
         reason=payload.reason,
         expected_version=payload.expected_version,
+        org_id=org_id,
     )
     await db.commit()  # rejected requests are recorded too
     if result.error is not None:

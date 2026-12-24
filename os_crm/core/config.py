@@ -10,6 +10,32 @@ class Settings(BaseSettings):
     database_url: str = Field(validation_alias="CRM_DATABASE_URL")
     upload_dir: Path = Field(default=Path("/app/uploads"), validation_alias="CRM_UPLOAD_DIR")
 
+    # Document management: company branding snapshot defaults, delivery providers, webhooks
+    company_name: str = Field(default="LETS Enterprise", validation_alias="CRM_COMPANY_NAME")
+    company_address: str = Field(default="", validation_alias="CRM_COMPANY_ADDRESS")
+    company_tax_id: str = Field(default="", validation_alias="CRM_COMPANY_TAX_ID")
+    company_email: str = Field(default="sales@example.com", validation_alias="CRM_COMPANY_EMAIL")
+    company_phone: str = Field(default="", validation_alias="CRM_COMPANY_PHONE")
+
+    email_provider: str = Field(default="noop", validation_alias="CRM_EMAIL_PROVIDER")
+    email_from: str = Field(default="no-reply@example.com", validation_alias="CRM_EMAIL_FROM")
+    resend_api_key: str | None = Field(default=None, validation_alias="RESEND_API_KEY")
+
+    whatsapp_provider: str = Field(default="noop", validation_alias="CRM_WHATSAPP_PROVIDER")
+    whatsapp_api_url: str | None = Field(default=None, validation_alias="CRM_WHATSAPP_API_URL")
+    whatsapp_access_token: str | None = Field(
+        default=None, validation_alias="CRM_WHATSAPP_ACCESS_TOKEN"
+    )
+    whatsapp_phone_number_id: str | None = Field(
+        default=None, validation_alias="CRM_WHATSAPP_PHONE_NUMBER_ID"
+    )
+
+    webhook_secret: str | None = Field(default=None, validation_alias="CRM_WEBHOOK_SECRET")
+    outbox_webhook_urls: str = Field(default="", validation_alias="CRM_OUTBOX_WEBHOOK_URLS")
+    allow_partial_invoicing: bool = Field(
+        default=False, validation_alias="CRM_ALLOW_PARTIAL_INVOICING"
+    )
+
     model_config = SettingsConfigDict(
         env_file=(".env", "../.env"),
         extra="ignore",

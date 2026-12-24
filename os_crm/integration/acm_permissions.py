@@ -24,6 +24,28 @@ add_permission("crm.activity.create", "Log activities on CRM inquiries")
 add_permission("crm.activity.void", "Void activities on CRM inquiries")
 
 add_permission("crm.quotation.manage", "Create and send CRM quotations")
+add_permission("crm.quotation.read", "Read CRM quotations, previews, downloads and history")
+add_permission("crm.quotation.approve", "Approve or reject CRM quotations within assigned scope")
+add_permission("crm.quotation.approve.l1", "Level 1 (Sales Manager) quotation discount approval")
+add_permission("crm.quotation.approve.l2", "Level 2 (Department Head) quotation discount approval")
+add_permission("crm.quotation.approve.finance", "Level 3 (Finance) quotation discount approval")
+add_permission(
+    "crm.quotation.approve.executive", "Level 4 (Executive Authority) quotation discount approval"
+)
+add_permission("crm.quotation.customer_decision", "Record customer quotation acceptance or decline")
+
+add_permission("crm.invoice.create", "Create CRM invoice drafts from accepted quotations")
+add_permission("crm.invoice.read", "Read CRM invoices, previews, downloads and history")
+add_permission("crm.invoice.approve", "Approve, reject or void CRM invoices (Finance)")
+add_permission("crm.invoice.send", "Deliver finalized CRM invoices via email and WhatsApp")
+
+add_permission("crm.document.read.all", "Read all organization quotations and invoices")
+add_permission(
+    "crm.document.manage.all", "Manage and recover any organization quotation or invoice"
+)
+add_permission("crm.document.template.manage", "Manage versioned quotation and invoice templates")
+add_permission("crm.document.policy.manage", "Manage discount and invoice approval policies")
+add_permission("crm.document.outbox.manage", "Inspect and dispatch CRM document outbox events")
 
 add_permission("crm.report.read", "Read CRM reports for own inquiries")
 add_permission("crm.report.read.all", "Read CRM reports for all inquiries")

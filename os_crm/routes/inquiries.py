@@ -8,11 +8,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from os_acm.core.database import get_db as get_acm_db
 from os_crm.core.database import get_db
 from os_crm.core.errors import CRMError
-from os_crm.model import Activity, Inquiry, Origin, Quotation
+from os_crm.model import Activity, DocumentType, Inquiry, Origin
 from os_crm.normalize import normalize_code, normalize_outcome, normalize_stage
-from os_crm.routes.deps import perm, user_id_of
+from os_crm.routes.deps import get_org_id, perm, user_id_of
+from os_crm.routes.documents import _command_response, _document_response
 from os_crm.schema.activities import ActivityCreate, ActivityResponse, ActivityVoid
 from os_crm.schema.common import Page
+from os_crm.schema.documents import CommandResponse, DocumentOut, QuotationDraftCreate
 from os_crm.schema.inquiries import (
     HistoryResponse,
     InquiryCreate,
@@ -20,9 +22,6 @@ from os_crm.schema.inquiries import (
     InquiryUpdate,
 )
 from os_crm.schema.transitions import (
-    QuotationCreate,
-    QuotationResponse,
-    QuotationSend,
     Reopen,
     TransitionCreate,
     TransitionResponse,
@@ -31,9 +30,9 @@ from os_crm.services import (
     access,
     activities,
     customers,
+    doc_lifecycle,
     history,
     inquiries,
-    quotations,
     transitions,
 )
 from os_crm.services.inquiries import InquiryFilters
@@ -234,61 +233,63 @@ async def void_activity(
 # --- quotations ---------------------------------------------------------------------------
 
 
-@router.get("/{inquiry_id}/quotations", response_model=list[QuotationResponse])
+@router.get("/{inquiry_id}/quotations", response_model=list[DocumentOut])
 async def list_quotations(
     inquiry_id: UUID,
     user=Depends(_READ),
+    org_id: UUID = Depends(get_org_id),
     db: AsyncSession = Depends(get_db),
     acm_db: AsyncSession = Depends(get_acm_db),
-) -> list[Quotation]:
+) -> list[dict]:
     await _readable(db, acm_db, inquiry_id, user_id_of(user))
-    return await quotations.list_quotations(db, inquiry_id)
+    docs, _total = await doc_lifecycle.list_documents(
+        db,
+        org_id,
+        doc_lifecycle.DocumentFilters(doc_type=DocumentType.QUOTATION, inquiry_id=inquiry_id),
+        limit=200,
+        offset=0,
+    )
+    return [_document_response(doc) for doc in docs]
 
 
 @router.post(
     "/{inquiry_id}/quotations",
-    response_model=QuotationResponse,
+    response_model=CommandResponse,
     status_code=status.HTTP_201_CREATED,
 )
 async def create_quotation(
     inquiry_id: UUID,
-    payload: QuotationCreate,
+    payload: QuotationDraftCreate,
     user=Depends(perm("crm.quotation.manage")),
+    org_id: UUID = Depends(get_org_id),
     db: AsyncSession = Depends(get_db),
     acm_db: AsyncSession = Depends(get_acm_db),
-) -> Quotation:
+) -> dict:
     actor = user_id_of(user)
     inquiry = await _actable(db, acm_db, inquiry_id, actor)
-    quotation = await quotations.create_quotation(
+    doc, rev = await doc_lifecycle.create_quotation(
         db,
         inquiry,
-        [line.model_dump() for line in payload.lines],
+        lines=[line.model_dump() for line in payload.lines] if payload.lines is not None else None,
         currency=payload.currency,
+        document_discount_amount=payload.document_discount_amount,
+        valid_until=payload.valid_until,
+        payment_terms=payload.payment_terms,
+        notes=payload.notes,
+        user_document_name=payload.user_document_name,
+        template_version_id=payload.template_version_id,
+        billing_overrides=(
+            payload.billing_overrides.model_dump(exclude_none=True)
+            if payload.billing_overrides is not None
+            else None
+        ),
+        terms_snapshot=payload.terms_snapshot,
         actor_id=actor,
+        org_id=org_id,
     )
     await db.commit()
-    return await quotations.load_quotation(db, quotation.id)
-
-
-@router.post("/{inquiry_id}/quotations/{quotation_id}/send", response_model=QuotationResponse)
-async def send_quotation(
-    inquiry_id: UUID,
-    quotation_id: UUID,
-    payload: QuotationSend,
-    user=Depends(perm("crm.quotation.manage")),
-    db: AsyncSession = Depends(get_db),
-    acm_db: AsyncSession = Depends(get_acm_db),
-) -> Quotation:
-    actor = user_id_of(user)
-    inquiry = await _actable(db, acm_db, inquiry_id, actor)
-    quotation = await quotations.load_quotation(db, quotation_id)
-    if quotation.inquiry_id != inquiry.id:
-        raise CRMError(404, "not_found", "Quotation not found.")
-    await quotations.send_quotation(
-        db, inquiry, quotation, sent_evidence=payload.sent_evidence, actor_id=actor
-    )
-    await db.commit()
-    return await quotations.load_quotation(db, quotation_id)
+    rev = await doc_lifecycle.load_revision(db, rev.id, org_id)
+    return _command_response(rev.document, rev, job_status="PREVIEW_READY")
 
 
 # --- lifecycle ----------------------------------------------------------------------------

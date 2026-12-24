@@ -33,16 +33,35 @@ async def _to_ffo(env, iid: str) -> str:
     )
     quotation = env.client.post(
         f"/crm/inquiries/{iid}/quotations",
-        json={"lines": [{"product_id": product, "quantity": "3", "unit_code": "SET", "unit_price": "1000"}]},
+        json={
+            "lines": [
+                {
+                    "product_id": product,
+                    "quantity": "3",
+                    "unit_code": "SET",
+                    "base_unit_price": "1000",
+                    "agreed_unit_price": "1000",
+                }
+            ]
+        },
     ).json()
-    assert quotation["amount"] == "3000.00"
+    assert quotation["state"] == "DRAFT"
+    assert quotation["revision"]["grand_total"] == "3000.00"
+    rev_id = quotation["revision_id"]
     missing = transition(env, iid, stage="OFR")
     assert missing.json()["missing_tasks"] == ["sent_quotation"]
-    sent = env.client.post(
-        f"/crm/inquiries/{iid}/quotations/{quotation['id']}/send",
-        json={"sent_evidence": "emailed PDF"},
+    submitted = env.client.post(
+        f"/crm/revisions/{rev_id}/submit",
+        json={"expected_version": quotation["row_version"]},
     )
-    assert sent.json()["status"] == "SENT"
+    assert submitted.status_code == 200, submitted.text
+    assert submitted.json()["state"] == "FINALIZED"
+    sent = env.client.post(
+        f"/crm/revisions/{rev_id}/send",
+        json={"channels": ["EMAIL"]},
+    )
+    assert sent.status_code == 202, sent.text
+    assert sent.json()["state"] == "SENT"
     assert transition(env, iid, stage="OFR").status_code == 200
     assert transition(
         env,
@@ -54,9 +73,9 @@ async def _to_ffo(env, iid: str) -> str:
         env,
         iid,
         stage="FFO",
-        evidence={"final_quotation_id": quotation["id"], "agreed_terms": "net 30"},
+        evidence={"final_quotation_id": rev_id, "agreed_terms": "net 30"},
     ).status_code == 200
-    return quotation["id"]
+    return rev_id
 
 
 async def test_seven_call_gate(env) -> None:
@@ -162,7 +181,8 @@ async def test_confirm_needs_higher_level_reviewer(env) -> None:
     assert inquiry["order_reference"] == "PO-1"
     assert inquiry["closed_by"] == str(env.users["manager"])
     quotes = env.client.get(f"/crm/inquiries/{iid}/quotations").json()
-    assert quotes[0]["status"] == "ACCEPTED"
+    assert quotes[0]["order_id"] == "PO-1"
+    assert quotes[0]["revisions"][0]["status"] == "SENT"
 
     # Closed: no more progression, activities or decisions.
     env.as_user("sales")

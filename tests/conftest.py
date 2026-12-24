@@ -30,6 +30,17 @@ async def env():
             "cmanager": (10, [*COMPLAINT_PERMS, *SALES_PERMS, "crm.inquiry.list.all",
                               "crm.inquiry.manage.all", "crm.inquiry.reopen",
                               "crm.inquiry.review"]),
+            # quotation/invoice approval roles
+            "sales_mgr": (10, ["crm.quotation.read", "crm.quotation.approve",
+                               "crm.quotation.approve.l1", "crm.document.read.all"]),
+            "dept_head": (15, ["crm.quotation.read", "crm.quotation.approve",
+                               "crm.quotation.approve.l2", "crm.document.read.all"]),
+            "finance": (15, ["crm.quotation.read", "crm.quotation.approve",
+                             "crm.quotation.approve.finance", "crm.invoice.create",
+                             "crm.invoice.read", "crm.invoice.approve", "crm.invoice.send",
+                             "crm.document.read.all"]),
+            "executive": (20, ["crm.quotation.read", "crm.quotation.approve",
+                               "crm.quotation.approve.executive", "crm.document.read.all"]),
             "nobody": (0, []),
         }
     )

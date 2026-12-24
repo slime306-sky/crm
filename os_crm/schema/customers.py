@@ -9,12 +9,17 @@ from os_crm.schema.common import LongText, ShortText
 class CustomerFields(BaseModel):
     contact_person: ShortText | None = None
     phone: str | None = Field(default=None, max_length=50)
+    whatsapp_number: str | None = Field(default=None, max_length=50)
     email: EmailStr | None = None
     area: ShortText | None = None
     city: ShortText | None = None
     state: ShortText | None = None
     country: ShortText | None = None
     site_address: LongText | None = None
+    billing_address: LongText | None = None
+    tax_id: str | None = Field(default=None, max_length=80)
+    email_consent: bool = True
+    whatsapp_consent: bool = True
     customer_type: str | None = Field(default=None, max_length=100)
     remark: LongText | None = None
 

@@ -1,4 +1,4 @@
-from sqlalchemy import JSON, Boolean, Column, Integer, String, UniqueConstraint
+from sqlalchemy import JSON, Boolean, Column, Integer, Numeric, String, Text, UniqueConstraint
 
 from os_crm.model.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
 
@@ -49,6 +49,9 @@ class Product(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
     name = Column(String(120), nullable=False, unique=True)
     duty = Column(String(40), nullable=True)
+    description = Column(Text, nullable=True)
+    base_price = Column(Numeric(14, 2), nullable=True)
+    default_tax_rate = Column(Numeric(5, 2), nullable=False, default=0, server_default="0.00")
     allowed_units = Column(JSON, nullable=False, default=list)
     is_active = Column(Boolean, nullable=False, default=True)
 

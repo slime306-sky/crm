@@ -142,7 +142,58 @@ Stored codes are always upper case. Input is folded to that form instead of bein
 | `ingest_dar_correction(DarCorrectionEvent, ...)` | new superseding activity |
 | `void_dar_activity(DarVoidEvent, ...)` | voids the DAR's activity; refused for the DAR that created the inquiry |
 | `search_customers(query, limit)`, `get_customer(id)`, `get_inquiry(id)`, `get_masters()` | read-only refs |
+| `get_document(id)`, `list_inquiry_documents(inquiry_id)`, `list_order_documents(order_id)` | read-only quotation/invoice document refs for OMS & TMS |
+| `attach_order_to_document(document_id, order_id, *, actor_id=None, org_id=None, session=None)` | attach confirmed OMS order reference to a CRM document (SAVEPOINT-safe in monolith) |
+| `fetch_pending_outbox_events(event_types, ...)`, `ack_outbox_event(event_id)`, `fail_outbox_event(event_id, error)` | transactional outbox consumption (`quote.finalized`, `quote.sent`, `quote.accepted`, `invoice.finalized`, `invoice.sent`, `*.approval_requested`) |
 
 Rejections raise `CRMIngestRejected(code, message, field_errors, status_code)`; nothing is
 written. The same `event_id` with the same payload returns the stored receipt; with a different
 payload it is rejected as `event_conflict`.
+
+## Quotations & Invoices (Document Management)
+
+All document endpoints enforce organization isolation (`X-Org-ID` header or Auth `org_id` claim;
+defaults to the default organization when omitted) and optimistic concurrency (`expected_version`
+body field or `If-Match` header).
+
+### Permissions
+
+| Permission | Allows |
+|---|---|
+| `crm.quotation.manage` / `crm.quotation.read` | create/edit/submit/send/withdraw quotation drafts; read previews, downloads, history |
+| `crm.quotation.approve`, `.approve.l1`, `.approve.l2`, `.approve.finance`, `.approve.executive` | multilevel discount approval steps (sequential, no self-approval, distinct approver per level) |
+| `crm.quotation.customer_decision` | record customer `ACCEPTED` / `DECLINED` evidence on active unexpired `SENT` quotations |
+| `crm.invoice.create` / `crm.invoice.read` / `crm.invoice.approve` / `crm.invoice.send` | create draft invoices from accepted quotations, approve/void (Finance), send finalized invoices |
+| `crm.document.read.all` / `crm.document.manage.all` | organization-wide document read / management & finalization recovery |
+| `crm.document.template.manage` / `crm.document.policy.manage` / `crm.document.outbox.manage` | versioned templates, discount/invoice approval policy bands, outbox administration |
+
+### Routes
+
+| Method | Path | Permission | Notes |
+|---|---|---|---|
+| POST | `/crm/inquiries/{id}/quotations` | `crm.quotation.manage` | Create quotation master + Revision 1 (`DRAFT`) + watermarked draft preview PDF |
+| GET | `/crm/inquiries/{id}/quotations` | read | List quotation documents for an inquiry |
+| POST | `/crm/quotations/{id}/revisions` | `crm.quotation.manage` | Create next `DRAFT` revision; keeps prior revisions & PDFs immutable |
+| POST | `/crm/quotations/{id}/invoices` | `crm.invoice.create` / `.approve` | Create `DRAFT` invoice from exact accepted quotation snapshot & confirmed order |
+| GET | `/crm/documents?type=&inquiry_id=&customer_id=&order_id=&status=&search=` | document read | Paginated list scoped to caller & organization |
+| GET | `/crm/documents/{id}` | document read | Full document with revisions, files, approvals, deliveries, `available_actions` |
+| PATCH | `/crm/documents/{id}` | manage | Update `user_document_name` only (audited metadata; never alters PDF or system filename) |
+| POST | `/crm/documents/{id}/order` | manage | Attach confirmed `order_id` reference |
+| GET | `/crm/revisions/{id}` | document read | Revision detail with state, totals, files, and `available_actions` |
+| PATCH | `/crm/revisions/{id}` | manage | Edit permitted `DRAFT` fields (`expected_version` / `If-Match`) and re-render preview |
+| POST | `/crm/revisions/{id}/submit` | manage | Freeze draft, evaluate discount/invoice policy (`200` auto-approved & finalized; `202` pending approval or finalization retry) |
+| POST | `/crm/revisions/{id}/withdraw` | manage | Withdraw `PENDING_APPROVAL` revision with reason |
+| POST | `/crm/revisions/{id}/cancel` | manage (`crm.invoice.approve` for invoice void) | Cancel quotation or void invoice with mandatory reason |
+| POST | `/crm/revisions/{id}/finalize-retry` | manage / approver | Recover `APPROVED` revision after renderer/storage failure; reuses reserved document number |
+| POST | `/crm/revisions/{id}/send` | send | Queue & dispatch `EMAIL` / `WHATSAPP` independently (`Idempotency-Key` supported; `202`) |
+| POST | `/crm/deliveries/{id}/retry` | send | Independently retry a failed channel delivery |
+| POST | `/crm/revisions/{id}/customer-decision` | `crm.quotation.customer_decision` / manage | Record verified `ACCEPTED` / `DECLINED` evidence on unexpired `SENT` quotation |
+| GET | `/crm/revisions/{id}/preview` | document read | Permission-checked `DRAFT`-watermarked PDF preview |
+| GET | `/crm/revisions/{id}/download` | document read | Permission-checked permanent finalized PDF download (SHA-256 verified; blocked until `FINALIZED`) |
+| GET | `/crm/revisions/{id}/history` | document read | Append-only event audit log, approval timeline, deliveries, and acceptances |
+| GET | `/crm/approval-steps` | approver | Actionable approval inbox |
+| POST | `/crm/approval-steps/{id}/decision` | approver | Approve or reject active sequential step (`expected_version` / `If-Match`; reason required on reject) |
+| POST | `/crm/webhooks/{provider}` | signed (`X-Webhook-Signature`) | Deduplicated delivery callback handler (`QUEUED`/`PROCESSING`/`SENT`/`DELIVERED`/`READ`/`FAILED`) |
+| GET / POST | `/crm/document-templates`, `.../{id}/versions`, `.../{id}/activate/{vid}` | `crm.document.template.manage` | Versioned HTML/CSS template registry |
+| GET / POST | `/crm/approval-policies` | `crm.document.policy.manage` | Configurable discount bands (overlap & gap validated) and invoice routing |
+| GET / POST | `/crm/outbox-events`, `.../dispatch`, `.../{event_id}/ack` | `crm.document.outbox.manage` | Inspect, dispatch to external OMS/TMS webhooks, or acknowledge outbox events |

@@ -1,7 +1,8 @@
 """Data shapes other modules exchange with CRM through ``os_crm.integration``."""
 
 from datetime import datetime
-from typing import Annotated, Literal
+from decimal import Decimal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, EmailStr, Field, model_validator
@@ -120,6 +121,51 @@ class InquiryRef(BaseModel):
     owner_id: UUID
     stage: str
     outcome: str
+
+
+class DocumentRevisionRef(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    document_id: UUID
+    revision_no: int
+    status: str
+    currency: str
+    grand_total: Decimal
+    finalized_at: datetime | None = None
+    sent_at: datetime | None = None
+
+
+class DocumentRef(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    org_id: UUID
+    doc_type: str
+    inquiry_id: UUID
+    customer_id: UUID
+    order_id: str | None = None
+    document_number: str | None = None
+    user_document_name: str | None = None
+    current_revision_id: UUID | None = None
+    current_status: str | None = None
+    grand_total: Decimal | None = None
+    currency: str | None = None
+
+
+class OutboxEventRef(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    org_id: UUID
+    event_id: str
+    event_type: str
+    aggregate_type: str
+    aggregate_id: UUID
+    payload: dict[str, Any]
+    status: str
+    attempts: int
+    created_at: datetime
 
 
 class CRMIngestRejected(Exception):

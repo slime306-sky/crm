@@ -25,9 +25,12 @@ from os_crm.integration.events import (
     DarCustomer,
     DarSalesEvent,
     DarVoidEvent,
+    DocumentRef,
+    DocumentRevisionRef,
     IngestResult,
     InquiryRef,
     LookupRef,
+    OutboxEventRef,
 )
 
 T = TypeVar("T")
@@ -181,6 +184,215 @@ async def get_masters(*, session: AsyncSession | None = None) -> dict[str, list[
         }
 
 
+def _to_doc_ref(doc) -> DocumentRef:
+    current = next(
+        (r for r in (doc.revisions or []) if r.id == doc.current_revision_id),
+        doc.revisions[-1] if doc.revisions else None,
+    )
+    return DocumentRef(
+        id=doc.id,
+        org_id=doc.org_id,
+        doc_type=doc.doc_type,
+        inquiry_id=doc.inquiry_id,
+        customer_id=doc.customer_id,
+        order_id=doc.order_id,
+        document_number=doc.document_number,
+        user_document_name=doc.user_document_name,
+        current_revision_id=doc.current_revision_id,
+        current_status=current.status if current is not None else None,
+        grand_total=current.grand_total if current is not None else None,
+        currency=current.currency if current is not None else None,
+    )
+
+
+async def get_document(
+    document_id: UUID,
+    *,
+    org_id: UUID | None = None,
+    session: AsyncSession | None = None,
+) -> DocumentRef | None:
+    """Read-only document summary for OMS / TMS / monolith callers."""
+    from sqlalchemy import select
+    from sqlalchemy.orm import selectinload
+
+    from os_crm.model import DEFAULT_ORG_ID, Document
+
+    scoped_org = org_id or DEFAULT_ORG_ID
+    async with _crm_session(session) as db:
+        doc = await db.scalar(
+            select(Document)
+            .options(selectinload(Document.revisions))
+            .where(Document.id == document_id, Document.org_id == scoped_org)
+        )
+        return _to_doc_ref(doc) if doc is not None else None
+
+
+async def list_inquiry_documents(
+    inquiry_id: UUID,
+    *,
+    doc_type: str | None = None,
+    org_id: UUID | None = None,
+    session: AsyncSession | None = None,
+) -> list[DocumentRef]:
+    from sqlalchemy import select
+    from sqlalchemy.orm import selectinload
+
+    from os_crm.model import DEFAULT_ORG_ID, Document
+
+    scoped_org = org_id or DEFAULT_ORG_ID
+    async with _crm_session(session) as db:
+        query = (
+            select(Document)
+            .options(selectinload(Document.revisions))
+            .where(Document.inquiry_id == inquiry_id, Document.org_id == scoped_org)
+        )
+        if doc_type:
+            query = query.where(Document.doc_type == doc_type.upper())
+        rows = await db.scalars(query.order_by(Document.created_at.desc()))
+        return [_to_doc_ref(d) for d in rows.all()]
+
+
+async def list_order_documents(
+    order_id: str,
+    *,
+    org_id: UUID | None = None,
+    session: AsyncSession | None = None,
+) -> list[DocumentRef]:
+    """List quotations and invoices linked to an OMS order reference."""
+    from sqlalchemy import select
+    from sqlalchemy.orm import selectinload
+
+    from os_crm.model import DEFAULT_ORG_ID, Document
+
+    scoped_org = org_id or DEFAULT_ORG_ID
+    async with _crm_session(session) as db:
+        rows = await db.scalars(
+            select(Document)
+            .options(selectinload(Document.revisions))
+            .where(Document.order_id == order_id, Document.org_id == scoped_org)
+            .order_by(Document.created_at.desc())
+        )
+        return [_to_doc_ref(d) for d in rows.all()]
+
+
+async def attach_order_to_document(
+    document_id: UUID,
+    order_id: str,
+    *,
+    actor_id: UUID | None = None,
+    org_id: UUID | None = None,
+    session: AsyncSession | None = None,
+) -> DocumentRef:
+    """Attach a confirmed OMS order reference to a CRM quotation/invoice document."""
+    from os_crm.core.errors import CRMError
+    from os_crm.model import DEFAULT_ORG_ID
+    from os_crm.services.doc_lifecycle import attach_order_reference
+
+    scoped_org = org_id or DEFAULT_ORG_ID
+    async with _crm_session(session) as db:
+        owns = session is None
+        try:
+            if owns:
+                doc = await attach_order_reference(
+                    db, document_id, order_id=order_id, actor_id=actor_id, org_id=scoped_org
+                )
+                await db.commit()
+                return _to_doc_ref(doc)
+            async with db.begin_nested():
+                doc = await attach_order_reference(
+                    db, document_id, order_id=order_id, actor_id=actor_id, org_id=scoped_org
+                )
+                return _to_doc_ref(doc)
+        except CRMError as error:
+            if owns:
+                await db.rollback()
+            raise _rejected(error) from None
+
+
+async def fetch_pending_outbox_events(
+    *,
+    event_types: list[str] | None = None,
+    org_id: UUID | None = None,
+    limit: int = 50,
+    session: AsyncSession | None = None,
+) -> list[OutboxEventRef]:
+    """Consume transactional CRM document events (for OMS / TMS workers or monolith bus)."""
+    from sqlalchemy import select
+
+    from os_crm.model import OutboxJob, OutboxStatus
+    from os_crm.services.history import utcnow
+
+    async with _crm_session(session) as db:
+        query = select(OutboxJob).where(
+            OutboxJob.status == OutboxStatus.PENDING,
+            OutboxJob.next_attempt_at <= utcnow(),
+        )
+        if org_id is not None:
+            query = query.where(OutboxJob.org_id == org_id)
+        if event_types:
+            query = query.where(OutboxJob.event_type.in_(event_types))
+        rows = await db.scalars(query.order_by(OutboxJob.created_at.asc()).limit(min(limit, 200)))
+        return [OutboxEventRef.model_validate(row) for row in rows.all()]
+
+
+async def ack_outbox_event(event_id: str, *, session: AsyncSession | None = None) -> bool:
+    """Mark a consumed outbox event as DONE (idempotent by event_id)."""
+    from sqlalchemy import select
+
+    from os_crm.model import OutboxJob, OutboxStatus
+    from os_crm.services.history import utcnow
+
+    async with _crm_session(session) as db:
+        owns = session is None
+        job = await db.scalar(select(OutboxJob).where(OutboxJob.event_id == event_id))
+        if job is None:
+            return False
+        job.status = OutboxStatus.DONE
+        job.processed_at = utcnow()
+        job.last_error = None
+        if owns:
+            await db.commit()
+        else:
+            await db.flush()
+        return True
+
+
+async def fail_outbox_event(
+    event_id: str,
+    error: str,
+    *,
+    retry_delay_seconds: int = 60,
+    max_attempts: int = 5,
+    session: AsyncSession | None = None,
+) -> bool:
+    """Record a failed outbox delivery attempt with exponential retry scheduling."""
+    from datetime import timedelta
+
+    from sqlalchemy import select
+
+    from os_crm.model import OutboxJob, OutboxStatus
+    from os_crm.services.history import utcnow
+
+    async with _crm_session(session) as db:
+        owns = session is None
+        job = await db.scalar(select(OutboxJob).where(OutboxJob.event_id == event_id))
+        if job is None:
+            return False
+        job.attempts = int(job.attempts or 0) + 1
+        job.last_error = error[:2000]
+        if job.attempts >= max_attempts:
+            job.status = OutboxStatus.FAILED
+        else:
+            job.next_attempt_at = utcnow() + timedelta(
+                seconds=retry_delay_seconds * (2 ** min(job.attempts - 1, 5))
+            )
+        if owns:
+            await db.commit()
+        else:
+            await db.flush()
+        return True
+
+
 __all__ = [
     "CRMIngestRejected",
     "CustomerRef",
@@ -189,14 +401,24 @@ __all__ = [
     "DarCustomer",
     "DarSalesEvent",
     "DarVoidEvent",
+    "DocumentRef",
+    "DocumentRevisionRef",
     "IngestResult",
     "InquiryRef",
     "LookupRef",
+    "OutboxEventRef",
+    "ack_outbox_event",
+    "attach_order_to_document",
+    "fail_outbox_event",
+    "fetch_pending_outbox_events",
     "get_customer",
+    "get_document",
     "get_inquiry",
     "get_masters",
     "ingest_dar_correction",
     "ingest_dar_sales",
+    "list_inquiry_documents",
+    "list_order_documents",
     "search_customers",
     "void_dar_activity",
 ]

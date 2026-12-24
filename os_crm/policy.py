@@ -14,7 +14,17 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from os_crm.core.errors import CRMError
-from os_crm.model import Activity, Inquiry, InquiryProduct, LookupValue, Quotation
+from os_crm.model import (
+    Activity,
+    Document,
+    DocumentRevision,
+    DocumentType,
+    Inquiry,
+    InquiryProduct,
+    LookupValue,
+    Quotation,
+    RevisionStatus,
+)
 from os_crm.normalize import normalize_code, truthy
 
 POLICY_VERSION = "2026-12-v1"
@@ -101,7 +111,20 @@ async def _product_lines(db: AsyncSession, inquiry: Inquiry, _evidence: dict[str
 
 
 async def _sent_quotation(db: AsyncSession, inquiry: Inquiry, _evidence: dict[str, Any]) -> bool:
-    count = await db.scalar(
+    doc_count = await db.scalar(
+        select(func.count(DocumentRevision.id))
+        .join(Document, Document.id == DocumentRevision.document_id)
+        .where(
+            Document.inquiry_id == inquiry.id,
+            Document.doc_type == DocumentType.QUOTATION,
+            DocumentRevision.status.in_((RevisionStatus.SENT, RevisionStatus.ACCEPTED)),
+            DocumentRevision.sent_at.is_not(None),
+            DocumentRevision.grand_total > 0,
+        )
+    )
+    if doc_count:
+        return True
+    legacy_count = await db.scalar(
         select(func.count(Quotation.id)).where(
             Quotation.inquiry_id == inquiry.id,
             Quotation.status.in_(("SENT", "ACCEPTED")),
@@ -109,7 +132,7 @@ async def _sent_quotation(db: AsyncSession, inquiry: Inquiry, _evidence: dict[st
             Quotation.amount > 0,
         )
     )
-    return bool(count)
+    return bool(legacy_count)
 
 
 async def _final_quotation(db: AsyncSession, inquiry: Inquiry, evidence: dict[str, Any]) -> bool:
@@ -117,6 +140,26 @@ async def _final_quotation(db: AsyncSession, inquiry: Inquiry, evidence: dict[st
         quotation_id = UUID(str(evidence.get("final_quotation_id")))
     except ValueError:
         return False
+    # Accept a controlled DocumentRevision ID, Document ID, or legacy Quotation ID.
+    rev = await db.get(DocumentRevision, quotation_id)
+    if rev is not None and rev.status in (RevisionStatus.SENT, RevisionStatus.ACCEPTED):
+        doc = await db.get(Document, rev.document_id)
+        if (
+            doc is not None
+            and doc.inquiry_id == inquiry.id
+            and doc.doc_type == DocumentType.QUOTATION
+        ):
+            return True
+    doc = await db.get(Document, quotation_id)
+    if doc is not None and doc.inquiry_id == inquiry.id and doc.doc_type == DocumentType.QUOTATION:
+        matched = await db.scalar(
+            select(func.count(DocumentRevision.id)).where(
+                DocumentRevision.document_id == doc.id,
+                DocumentRevision.status.in_((RevisionStatus.SENT, RevisionStatus.ACCEPTED)),
+            )
+        )
+        if matched:
+            return True
     quotation = await db.get(Quotation, quotation_id)
     return (
         quotation is not None

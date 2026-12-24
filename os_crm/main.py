@@ -7,15 +7,24 @@ from sqlalchemy.orm.exc import StaleDataError
 
 from os_crm.core.errors import CRMError, install_error_handlers
 from os_crm.routes import (
+    approval_policies_router,
+    approval_steps_router,
     complaint_categories_router,
     complaint_reroute_router,
     complaint_settings_router,
     complaints_router,
     customers_router,
+    deliveries_router,
+    document_outbox_router,
+    document_templates_router,
+    documents_router,
     inquiries_router,
     masters_router,
+    quotations_router,
     reports_router,
+    revisions_router,
     transitions_router,
+    webhooks_router,
 )
 from os_crm.services.history import request_id_var
 
@@ -29,6 +38,15 @@ _UNPREFIXED = (
     "complaints",
     "complaint-categories",
     "complaint-settings",
+    "documents",
+    "quotations",
+    "revisions",
+    "approval-steps",
+    "deliveries",
+    "webhooks",
+    "document-templates",
+    "approval-policies",
+    "outbox-events",
 )
 
 
@@ -76,6 +94,8 @@ def create_app() -> FastAPI:
             "Content-Type",
             "X-Request-ID",
             "Idempotency-Key",
+            "If-Match",
+            "X-Org-ID",
         ],
         expose_headers=["X-Request-ID"],
     )
@@ -117,6 +137,15 @@ def create_app() -> FastAPI:
     application.include_router(complaint_settings_router)
     application.include_router(complaint_reroute_router)
     application.include_router(complaints_router)
+    application.include_router(documents_router)
+    application.include_router(quotations_router)
+    application.include_router(revisions_router)
+    application.include_router(approval_steps_router)
+    application.include_router(deliveries_router)
+    application.include_router(webhooks_router)
+    application.include_router(document_templates_router)
+    application.include_router(approval_policies_router)
+    application.include_router(document_outbox_router)
     return application
 
 

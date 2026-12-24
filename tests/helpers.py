@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import Any
 from uuid import UUID, uuid4
@@ -28,6 +30,26 @@ from os_crm.model import (
     Product,
 )
 from os_crm.seed_data import complaint_category_rows, lookup_rows, product_rows, settings_row
+from os_crm.services import doc_delivery, doc_renderer, doc_storage
+
+DOCUMENT_PERMS = [
+    "crm.quotation.read",
+    "crm.quotation.approve",
+    "crm.quotation.approve.l1",
+    "crm.quotation.approve.l2",
+    "crm.quotation.approve.finance",
+    "crm.quotation.approve.executive",
+    "crm.quotation.customer_decision",
+    "crm.invoice.create",
+    "crm.invoice.read",
+    "crm.invoice.approve",
+    "crm.invoice.send",
+    "crm.document.read.all",
+    "crm.document.manage.all",
+    "crm.document.template.manage",
+    "crm.document.policy.manage",
+    "crm.document.outbox.manage",
+]
 
 COMPLAINT_PERMS = [
     "crm.complaint.create",
@@ -73,6 +95,7 @@ ALL_PERMS = [
     "crm.report.read.all",
     "crm.master.manage",
     *COMPLAINT_PERMS,
+    *DOCUMENT_PERMS,
 ]
 
 SALES_PERMS = [
@@ -87,6 +110,8 @@ SALES_PERMS = [
     "crm.activity.create",
     "crm.activity.void",
     "crm.quotation.manage",
+    "crm.quotation.read",
+    "crm.quotation.customer_decision",
     "crm.report.read",
 ]
 
@@ -120,6 +145,7 @@ class Env:
     acm: Any
     users: dict[str, UUID]
     engines: list[Any]
+    temp_dir: TemporaryDirectory | None = None
     current: dict[str, UUID] = field(default_factory=dict)
     restore: dict[str, Any] = field(default_factory=dict)
 
@@ -137,8 +163,14 @@ class Env:
         app.dependency_overrides.clear()
         crm_database.SessionFactory = self.restore["crm"]
         acm_database.SessionFactory = self.restore["acm"]
+        doc_storage.set_storage(None)
+        doc_renderer.set_renderer(None)
+        doc_delivery.set_email_provider(None)
+        doc_delivery.set_whatsapp_provider(None)
         for engine in self.engines:
             await engine.dispose()
+        if self.temp_dir is not None:
+            self.temp_dir.cleanup()
 
 
 async def make_env(users: dict[str, tuple[int, list[str]]]) -> Env:
@@ -175,12 +207,19 @@ async def make_env(users: dict[str, tuple[int, list[str]]]) -> Env:
             acm_db.add(UserRole(user_id=ids[user_name], role_id=role.id))
         await acm_db.commit()
 
+    temp_dir = TemporaryDirectory()
+    doc_storage.set_storage(doc_storage.LocalPrivateDocumentStorage(Path(temp_dir.name)))
+    doc_renderer.set_renderer(None)
+    doc_delivery.set_email_provider(None)
+    doc_delivery.set_whatsapp_provider(None)
+
     env = Env(
         client=TestClient(app),
         crm=crm_factory,
         acm=acm_factory,
         users=ids,
         engines=[crm_engine, acm_engine],
+        temp_dir=temp_dir,
         restore={"crm": crm_database.SessionFactory, "acm": acm_database.SessionFactory},
     )
     crm_database.SessionFactory = crm_factory
@@ -220,7 +259,13 @@ def call(remark: str | None = "talked", response: str = "WARM", status: str = "C
 
 def create_inquiry(env: Env, **overrides) -> dict:
     body = {
-        "customer": {"name": "Acme Industries", "city": "Ahmedabad", "state": "Gujarat"},
+        "customer": {
+            "name": "Acme Industries",
+            "email": "acme@acme-test.example",
+            "phone": "+919900001111",
+            "city": "Ahmedabad",
+            "state": "Gujarat",
+        },
         "source_code": "SELF GENERATED",
         "application_type_code": "COMMERCIAL",
         "site_city": "Ahmedabad",
@@ -262,7 +307,7 @@ async def make_cfm_sale(env: Env, customer: dict | None = None, products: int = 
     """
     previous = env.current.get("id")
     env.as_user("cmanager")
-    body = {"customer": customer} if customer else {}
+    body = {"customer": {**customer, "email": customer.get("email", "buyer@acme-test.example")}} if customer else {}
     inquiry = create_inquiry(env, **body)
     iid = inquiry["id"]
     log_calls(env, iid, 7)
@@ -285,11 +330,19 @@ async def make_cfm_sale(env: Env, customer: dict | None = None, products: int = 
     assert patched.status_code == 200, patched.text
     quote = env.client.post(
         f"/crm/inquiries/{iid}/quotations",
-        json={"lines": [{**line, "unit_price": "1000"} for line in lines]},
+        json={"lines": [{**line, "base_unit_price": "1000", "agreed_unit_price": "1000"} for line in lines]},
     ).json()
-    env.client.post(
-        f"/crm/inquiries/{iid}/quotations/{quote['id']}/send", json={"sent_evidence": "mail"}
+    rev_id = quote["revision_id"]
+    sub = env.client.post(
+        f"/crm/revisions/{rev_id}/submit",
+        json={"expected_version": quote["row_version"]},
     )
+    assert sub.status_code == 200, sub.text
+    sent = env.client.post(
+        f"/crm/revisions/{rev_id}/send",
+        json={"channels": ["EMAIL"]},
+    )
+    assert sent.status_code == 202, sent.text
     assert transition(env, iid, stage="OFR").status_code == 200
     assert (
         transition(

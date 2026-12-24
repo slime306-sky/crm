@@ -10,6 +10,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from os_crm.core.errors import CRMError, not_found
 from os_crm.model import (
+    Document,
+    DocumentRevision,
+    DocumentType,
     Inquiry,
     Quotation,
     QuotationStatus,
@@ -111,9 +114,34 @@ async def _apply_outcome(
         inquiry.confirmed_amount = Decimal(str(evidence.get("confirmed_amount")))
         final_id = evidence.get("final_quotation_id")
         if final_id:
-            quotation = await db.get(Quotation, UUID(str(final_id)))
+            target_uuid = UUID(str(final_id))
+            quotation = await db.get(Quotation, target_uuid)
             if quotation is not None and quotation.inquiry_id == inquiry.id:
                 quotation.status = QuotationStatus.ACCEPTED
+            # Synchronize confirmed order_reference onto the controlled quotation Document.
+            doc = await db.get(Document, target_uuid)
+            if doc is None:
+                rev = await db.get(DocumentRevision, target_uuid)
+                if rev is not None:
+                    doc = await db.get(Document, rev.document_id)
+            if (
+                doc is not None
+                and doc.inquiry_id == inquiry.id
+                and doc.doc_type == DocumentType.QUOTATION
+            ):
+                if inquiry.order_reference and not doc.order_id:
+                    doc.order_id = inquiry.order_reference
+        elif inquiry.order_reference:
+            # Attach order_reference to any quotation document on this inquiry lacking an order_id.
+            docs = await db.scalars(
+                select(Document).where(
+                    Document.inquiry_id == inquiry.id,
+                    Document.doc_type == DocumentType.QUOTATION,
+                    Document.order_id.is_(None),
+                )
+            )
+            for doc in docs:
+                doc.order_id = inquiry.order_reference
     else:
         inquiry.close_reason_code = evidence.get("reason_code")
         inquiry.closure_remark = evidence.get("closure_remark")

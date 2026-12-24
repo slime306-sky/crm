@@ -42,6 +42,8 @@ _SALES = [
     "crm.activity.create",
     "crm.activity.void",
     "crm.quotation.manage",
+    "crm.quotation.read",
+    "crm.quotation.customer_decision",
     "crm.report.read",
 ]
 ROLE_PERMISSIONS: dict[str, list[str]] = {
@@ -409,23 +411,35 @@ class Seeder:
         )
 
     def quotation(self, who: str, iid: str, lines: list[dict], send=True) -> dict:
+        normalized = [
+            {
+                **line,
+                "base_unit_price": line.get("base_unit_price", line.get("unit_price", "1000")),
+                "agreed_unit_price": line.get("agreed_unit_price", line.get("unit_price", "1000")),
+            }
+            for line in lines
+        ]
         q = (
             self.u[who]
-            .post(f"/inquiries/{iid}/quotations", "create quotation", json={"lines": lines})
+            .post(f"/inquiries/{iid}/quotations", "create quotation draft", json={"lines": normalized})
             .json()
         )
+        rev_id = q["revision_id"]
         if send:
-            q = (
-                self.u[who]
-                .post(
-                    f"/inquiries/{iid}/quotations/{q['id']}/send",
-                    "send quotation",
-                    200,
-                    json={"sent_evidence": "PDF emailed to customer"},
-                )
-                .json()
+            sub = self.u[who].post(
+                f"/revisions/{rev_id}/submit",
+                "submit quotation (auto-approve & finalize)",
+                200,
+                json={"expected_version": q["row_version"]},
             )
-        return q
+            self.u[who].post(
+                f"/revisions/{rev_id}/send",
+                "send finalized quotation via email",
+                202,
+                json={"channels": ["EMAIL"]},
+            )
+            return {"id": rev_id, "document_id": q["document_id"], **sub.json()}
+        return {"id": rev_id, "document_id": q["document_id"], **q}
 
     def product_lines(self, n=1) -> list[dict]:
         lines = []

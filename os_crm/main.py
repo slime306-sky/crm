@@ -1,10 +1,13 @@
+import asyncio
 import os
 import uuid
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm.exc import StaleDataError
 
+from os_crm.core.config import settings
 from os_crm.core.errors import CRMError, install_error_handlers
 from os_crm.routes import (
     approval_policies_router,
@@ -18,6 +21,7 @@ from os_crm.routes import (
     document_outbox_router,
     document_templates_router,
     documents_router,
+    history_router,
     inquiries_router,
     masters_router,
     quotations_router,
@@ -25,8 +29,10 @@ from os_crm.routes import (
     revisions_router,
     transitions_router,
     webhooks_router,
+    workflows_router,
 )
 from os_crm.services.history import request_id_var
+from os_crm.services.workers import worker_loop
 
 _UNPREFIXED = (
     "masters",
@@ -47,6 +53,8 @@ _UNPREFIXED = (
     "document-templates",
     "approval-policies",
     "outbox-events",
+    "workflows",
+    "history",
 )
 
 
@@ -74,9 +82,25 @@ class CrmPrefixFallback:
         await self.app(scope, receive, send)
 
 
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    task: asyncio.Task | None = None
+    if settings.enable_background_workers:
+        task = asyncio.create_task(worker_loop())
+    try:
+        yield
+    finally:
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+
 def create_app() -> FastAPI:
     """Create the CRM FastAPI application."""
-    application = FastAPI(title="CRM Module")
+    application = FastAPI(title="CRM Module", lifespan=_lifespan)
 
     allowed_origins = [
         origin.strip() for origin in os.getenv("ALLOWED_ORIGINS", "").split(",") if origin.strip()
@@ -146,6 +170,8 @@ def create_app() -> FastAPI:
     application.include_router(document_templates_router)
     application.include_router(approval_policies_router)
     application.include_router(document_outbox_router)
+    application.include_router(workflows_router)
+    application.include_router(history_router)
     return application
 
 

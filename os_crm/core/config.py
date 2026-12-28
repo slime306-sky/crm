@@ -35,6 +35,21 @@ class Settings(BaseSettings):
     allow_partial_invoicing: bool = Field(
         default=False, validation_alias="CRM_ALLOW_PARTIAL_INVOICING"
     )
+    enable_background_workers: bool = Field(
+        default=False, validation_alias="CRM_ENABLE_BACKGROUND_WORKERS"
+    )
+    worker_poll_seconds: int = Field(
+        default=60, ge=5, validation_alias="CRM_WORKER_POLL_SECONDS"
+    )
+    followup_due_soon_hours: int = Field(
+        default=24, ge=1, validation_alias="CRM_FOLLOWUP_DUE_SOON_HOURS"
+    )
+    followup_escalation_hours: int = Field(
+        default=48, ge=1, validation_alias="CRM_FOLLOWUP_ESCALATION_HOURS"
+    )
+    enforce_customer_pii_masking: bool = Field(
+        default=False, validation_alias="CRM_ENFORCE_CUSTOMER_PII_MASKING"
+    )
 
     model_config = SettingsConfigDict(
         env_file=(".env", "../.env"),

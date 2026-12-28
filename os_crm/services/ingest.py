@@ -15,7 +15,7 @@ from os_crm.integration.events import (
     IngestResult,
 )
 from os_crm.model import Activity, IngestReceipt, Inquiry, Origin
-from os_crm.services import access, activities, customers, inquiries
+from os_crm.services import access, activities, customers, history, inquiries, lead_routing
 from os_crm.services.masters import validate_codes
 
 
@@ -78,10 +78,20 @@ async def sales(db: AsyncSession, acm_db: AsyncSession, event: DarSalesEvent, di
         customer = await customers.create_customer(
             db, event.customer.model_dump(), event.reporter_id, Origin.DAR
         )
+        routing_decision = await lead_routing.resolve_owner(
+            db,
+            site_city=customer.city,
+            site_state=customer.state,
+            source_code=event.source_code,
+            application_type_code=event.application_type_code,
+        )
+        assigned_owner = (
+            routing_decision.owner_id if routing_decision is not None else event.reporter_id
+        )
         inquiry = await inquiries.create_inquiry(
             db,
             customer_id=customer.id,
-            owner_id=event.reporter_id,
+            owner_id=assigned_owner,
             origin=Origin.DAR,
             actor_id=event.reporter_id,
             data={
@@ -95,6 +105,20 @@ async def sales(db: AsyncSession, acm_db: AsyncSession, event: DarSalesEvent, di
             },
             source_dar_entry_id=event.dar_entry_id,
         )
+        if routing_decision is not None:
+            await history.record(
+                db,
+                inquiry.id,
+                "lead_routed",
+                event.reporter_id,
+                changes={
+                    "rule_id": routing_decision.rule_id,
+                    "rule_name": routing_decision.rule_name,
+                    "owner_id": {"before": event.reporter_id, "after": routing_decision.owner_id},
+                    "candidates": routing_decision.candidates,
+                },
+                ref_id=routing_decision.rule_id,
+            )
     else:
         assert event.customer_id is not None
         customer = await customers.get_customer(db, event.customer_id)

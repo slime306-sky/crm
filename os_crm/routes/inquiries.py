@@ -26,6 +26,7 @@ from os_crm.schema.transitions import (
     TransitionCreate,
     TransitionResponse,
 )
+from os_crm.schema.workflows import LeadAutoRouteResult
 from os_crm.services import (
     access,
     activities,
@@ -33,6 +34,8 @@ from os_crm.services import (
     doc_lifecycle,
     history,
     inquiries,
+    lead_routing,
+    stage_access,
     transitions,
 )
 from os_crm.services.inquiries import InquiryFilters
@@ -58,22 +61,37 @@ async def _actable(db, acm_db, inquiry_id: UUID, user_id: UUID) -> Inquiry:
 async def create_inquiry(
     payload: InquiryCreate,
     user=Depends(perm("crm.inquiry.create")),
+    org_id: UUID = Depends(get_org_id),
     db: AsyncSession = Depends(get_db),
     acm_db: AsyncSession = Depends(get_acm_db),
 ) -> Inquiry:
     actor = user_id_of(user)
-    owner = payload.owner_id or actor
-    if owner != actor:
+    if payload.owner_id is not None and payload.owner_id != actor:
         await access.require(acm_db, actor, "crm.inquiry.manage.all")
     if payload.customer is not None:
         await access.require(acm_db, actor, "crm.customer.create")
         customer = await customers.create_customer(
-            db, payload.customer.model_dump(), actor, Origin.CRM
+            db, payload.customer.model_dump(), actor, Origin.CRM, org_id=org_id
         )
     else:
-        customer = await customers.get_customer(db, payload.customer_id)
+        customer = await customers.get_customer(db, payload.customer_id, org_id=org_id)
         if not customer.is_active:
             raise CRMError(422, "validation", "Customer is inactive.")
+
+    routing_decision = None
+    if payload.owner_id is not None:
+        owner = payload.owner_id
+    else:
+        routing_decision = await lead_routing.resolve_owner(
+            db,
+            site_city=payload.site_city or customer.city,
+            site_state=payload.site_state or customer.state,
+            source_code=payload.source_code,
+            application_type_code=payload.application_type_code,
+            product_ids=[line.product_id for line in payload.products],
+        )
+        owner = routing_decision.owner_id if routing_decision is not None else actor
+
     inquiry = await inquiries.create_inquiry(
         db,
         customer_id=customer.id,
@@ -85,6 +103,20 @@ async def create_inquiry(
         ),
         products=[line.model_dump() for line in payload.products],
     )
+    if routing_decision is not None:
+        await history.record(
+            db,
+            inquiry.id,
+            "lead_routed",
+            actor,
+            changes={
+                "rule_id": routing_decision.rule_id,
+                "rule_name": routing_decision.rule_name,
+                "owner_id": {"before": actor, "after": routing_decision.owner_id},
+                "candidates": routing_decision.candidates,
+            },
+            ref_id=routing_decision.rule_id,
+        )
     await db.commit()
     return await inquiries.load_inquiry(db, inquiry.id)
 
@@ -163,6 +195,8 @@ async def update_inquiry(
     products = (
         [line.model_dump() for line in payload.products] if payload.products is not None else None
     )
+    changing_fields = set(changes.keys()) | ({"products"} if products is not None else set())
+    await stage_access.require_stage_edit(db, acm_db, inquiry, actor, changing_fields)
     await inquiries.update_inquiry(
         db,
         inquiry,
@@ -373,6 +407,18 @@ async def reopen_inquiry(
     )
     await db.commit()
     return await inquiries.load_inquiry(db, inquiry_id)
+
+
+@router.post("/{inquiry_id}/auto-route", response_model=LeadAutoRouteResult)
+async def auto_route_inquiry(
+    inquiry_id: UUID,
+    user=Depends(perm(["crm.workflow.manage", "crm.inquiry.manage.all"], condition="ANY")),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    inquiry = await inquiries.load_inquiry(db, inquiry_id, for_update=True)
+    result = await lead_routing.auto_route_inquiry(db, inquiry, actor_id=user_id_of(user))
+    await db.commit()
+    return result
 
 
 @router.get("/{inquiry_id}/history", response_model=Page[HistoryResponse])

@@ -35,7 +35,7 @@ from os_crm.policy import (
     evaluate,
     rule_for,
 )
-from os_crm.services import access, history
+from os_crm.services import access, history, stage_access
 from os_crm.services.activities import count_eligible_calls
 from os_crm.services.history import jsonable, utcnow
 from os_crm.services.inquiries import check_version, load_inquiry
@@ -287,6 +287,7 @@ async def request_transition(
 ) -> TransitionResult:
     inquiry = await load_inquiry(db, inquiry_id, for_update=True)
     await access.require_act_on_inquiry(acm_db, actor_id, inquiry)
+    await stage_access.require_stage_transition(db, acm_db, inquiry, actor_id)
     ensure_open(inquiry)
     check_version(inquiry, expected_version)
     if await _pending_exists(db, inquiry.id):

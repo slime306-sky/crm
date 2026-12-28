@@ -14,10 +14,12 @@ from os_crm.routes.documents import (
     revisions_router,
     webhooks_router,
 )
+from os_crm.routes.history import router as history_router
 from os_crm.routes.inquiries import router as inquiries_router
 from os_crm.routes.masters import router as masters_router
 from os_crm.routes.reports import router as reports_router
 from os_crm.routes.transitions import router as transitions_router
+from os_crm.routes.workflows import router as workflows_router
 
 __all__ = [
     "approval_policies_router",
@@ -31,6 +33,7 @@ __all__ = [
     "document_outbox_router",
     "document_templates_router",
     "documents_router",
+    "history_router",
     "inquiries_router",
     "masters_router",
     "quotations_router",
@@ -38,4 +41,5 @@ __all__ = [
     "revisions_router",
     "transitions_router",
     "webhooks_router",
+    "workflows_router",
 ]

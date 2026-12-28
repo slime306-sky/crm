@@ -17,6 +17,7 @@ from os_crm.services.inquiries import InquiryFilters, apply_filters
 GROUP_COLUMNS = {
     "stage": Inquiry.stage,
     "owner": Inquiry.owner_id,
+    "customer": Inquiry.customer_id,
     "source": Inquiry.source_code,
     "city": Inquiry.site_city,
     "state": Inquiry.site_state,

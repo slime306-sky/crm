@@ -3,9 +3,14 @@
 from os_acm.integration.permissions import add_permission
 
 add_permission("crm.customer.list", "List and search CRM customers")
+add_permission("crm.customer.list.all", "List and read all organization CRM customers")
 add_permission("crm.customer.read", "Read a CRM customer")
+add_permission(
+    "crm.customer.pii.read", "Read unmasked personal contact and tax details of CRM customers"
+)
 add_permission("crm.customer.create", "Create CRM customers")
 add_permission("crm.customer.update", "Update CRM customers")
+add_permission("crm.customer.document.manage", "Upload and manage general CRM customer documents")
 
 add_permission("crm.inquiry.create", "Create CRM inquiries directly in CRM")
 add_permission("crm.inquiry.list", "List own CRM inquiries")
@@ -14,6 +19,20 @@ add_permission("crm.inquiry.read", "Read a CRM inquiry, its activities and histo
 add_permission("crm.inquiry.update", "Update allowed master fields of own CRM inquiries")
 add_permission("crm.inquiry.manage.all", "Act on CRM inquiries owned by other employees")
 add_permission("crm.inquiry.transition", "Request CRM inquiry stage and outcome transitions")
+add_permission("crm.inquiry.stage.ucc.edit", "Edit CRM inquiries in stage UCC")
+add_permission("crm.inquiry.stage.ucc.transition", "Transition CRM inquiries out of stage UCC")
+add_permission("crm.inquiry.stage.ufa.edit", "Edit CRM inquiries in stage UFA")
+add_permission("crm.inquiry.stage.ufa.transition", "Transition CRM inquiries out of stage UFA")
+add_permission("crm.inquiry.stage.im.edit", "Edit CRM inquiries in stage I&M")
+add_permission("crm.inquiry.stage.im.transition", "Transition CRM inquiries out of stage I&M")
+add_permission("crm.inquiry.stage.ffi.edit", "Edit CRM inquiries in stage FFI")
+add_permission("crm.inquiry.stage.ffi.transition", "Transition CRM inquiries out of stage FFI")
+add_permission("crm.inquiry.stage.ofr.edit", "Edit CRM inquiries in stage OFR")
+add_permission("crm.inquiry.stage.ofr.transition", "Transition CRM inquiries out of stage OFR")
+add_permission("crm.inquiry.stage.ung.edit", "Edit CRM inquiries in stage UNG")
+add_permission("crm.inquiry.stage.ung.transition", "Transition CRM inquiries out of stage UNG")
+add_permission("crm.inquiry.stage.ffo.edit", "Edit CRM inquiries in stage FFO")
+add_permission("crm.inquiry.stage.ffo.transition", "Transition CRM inquiries out of stage FFO")
 add_permission(
     "crm.inquiry.review",
     "Approve or reject CRM inquiry transitions from lower-hierarchy roles",
@@ -49,8 +68,13 @@ add_permission("crm.document.outbox.manage", "Inspect and dispatch CRM document 
 
 add_permission("crm.report.read", "Read CRM reports for own inquiries")
 add_permission("crm.report.read.all", "Read CRM reports for all inquiries")
+add_permission(
+    "crm.history.read",
+    "Search unified CRM history across customers, inquiries, complaints and documents",
+)
 
 add_permission("crm.master.manage", "Manage CRM lookup values and products")
+add_permission("crm.workflow.manage", "Configure and trigger CRM workflow automations")
 
 add_permission(
     "crm.complaint.create", "Log complaint tickets and edit their intake while in CREATE"

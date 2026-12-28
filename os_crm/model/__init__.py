@@ -18,7 +18,13 @@ from os_crm.model.complaint import (
     ProductScope,
     TicketStatus,
 )
-from os_crm.model.customer import Customer, Origin
+from os_crm.model.customer import (
+    Customer,
+    CustomerDocument,
+    CustomerDocumentCategory,
+    CustomerHistory,
+    Origin,
+)
 from os_crm.model.document import (
     DEFAULT_ORG_ID,
     ActorType,
@@ -54,6 +60,14 @@ from os_crm.model.masters import Counter, LookupGroup, LookupValue, Product
 from os_crm.model.quotation import Quotation, QuotationLine, QuotationStatus
 from os_crm.model.receipt import IngestReceipt
 from os_crm.model.transition import RequestKind, RequestStatus, TransitionRequest
+from os_crm.model.workflow import (
+    FollowupReminder,
+    LeadRoutingRule,
+    LeadRoutingSettings,
+    ReminderStatus,
+    ReminderType,
+    StageAccessRule,
+)
 
 __all__ = [
     "ActorType",
@@ -80,6 +94,9 @@ __all__ = [
     "Customer",
     "CustomerAcceptance",
     "CustomerDecision",
+    "CustomerDocument",
+    "CustomerDocumentCategory",
+    "CustomerHistory",
     "DEFAULT_ORG_ID",
     "DeliveryChannel",
     "DeliveryStatus",
@@ -97,10 +114,13 @@ __all__ = [
     "DocumentType",
     "ExecutionStatus",
     "FeedbackStatus",
+    "FollowupReminder",
     "HistoryEvent",
     "IngestReceipt",
     "Inquiry",
     "InquiryProduct",
+    "LeadRoutingRule",
+    "LeadRoutingSettings",
     "LookupGroup",
     "LookupValue",
     "Origin",
@@ -112,9 +132,12 @@ __all__ = [
     "Quotation",
     "QuotationLine",
     "QuotationStatus",
+    "ReminderStatus",
+    "ReminderType",
     "RequestKind",
     "RequestStatus",
     "RevisionStatus",
+    "StageAccessRule",
     "StepStatus",
     "TicketStatus",
     "TransitionRequest",
